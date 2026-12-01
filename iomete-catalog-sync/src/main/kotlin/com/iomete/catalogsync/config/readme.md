@@ -6,6 +6,10 @@ A catalog property rule uses the key as saved on the catalog, such as `iomete.go
 in the Spark settings it opens the catalog with, where it sits as `spark.sql.catalog.<catalog>.<key>`. A rule may also
 give that full key, which then applies to that catalog only.
 
+For a catalog the job was launched with (every catalog in a private domain), those settings are the ones the job got
+when it was deployed. A scheduled job keeps them across runs, so a catalog property changed later only applies once
+the job is saved again.
+
 ```json
 {
   "exclusion_rules": {
