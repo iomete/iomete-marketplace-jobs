@@ -56,6 +56,46 @@ class RulesHelperTest {
     }
 
     @Test
+    fun `enforceCatalogExclusionRules matches a rule given with the catalog's full Spark key`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(filterByProperties = mapOf("spark.sql.catalog.sales.key" to "value"))
+        )
+
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules("sales", mapOf("spark.sql.catalog.sales.key" to "value"))
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules does not apply a full-key rule for another catalog`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(filterByProperties = mapOf("spark.sql.catalog.finance.key" to "value"))
+        )
+        val settings = mapOf(
+            "spark.sql.catalog.sales.key" to "value",
+            "spark.sql.catalog.finance.key" to "value",
+        )
+
+        assertDoesNotThrow {
+            exclusionRules.enforceCatalogExclusionRules("sales", settings)
+        }
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules("finance", settings)
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules does not apply a full-key rule for a catalog whose name starts with this one's`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(filterByProperties = mapOf("spark.sql.catalog.sales_eu.key" to "value"))
+        )
+
+        assertDoesNotThrow {
+            exclusionRules.enforceCatalogExclusionRules("sales", mapOf("spark.sql.catalog.sales_eu.key" to "value"))
+        }
+    }
+
+    @Test
     fun `enforceSchemaExclusionRules should throw exception for matching properties`() {
         val exclusionRules = ExclusionRules(schemas = GeneralFilter(filterByProperties = mapOf("key" to "value")))
         val schema = "excluded_schema"

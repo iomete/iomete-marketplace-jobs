@@ -23,7 +23,8 @@ fun Map<String, Any?>.matchesAnyExclusion(exclusionRules: Map<String, String>): 
 
 /**
  * Skips a catalog by name, or by a property in [sparkSettings], the settings the job opens it with. Spark holds a
- * catalog's properties under its own key, so a rule's key is looked up there.
+ * catalog's properties under its own key, so a rule's key is looked up there. A rule may also give the full Spark
+ * key; one naming another catalog never matches this one.
  */
 fun ExclusionRules.enforceCatalogExclusionRules(
     catalogName: String,
@@ -33,9 +34,10 @@ fun ExclusionRules.enforceCatalogExclusionRules(
         ExcludedItemException("Catalog `$catalogName` is excluded from indexing due to name matching.")
     }
 
+    val ownPrefix = "${sparkCatalogKey(catalogName)}."
     val filters =
         (catalogs.filterByProperties + defaultRule.filterByProperties)
-            .mapKeys { (key, _) -> "${sparkCatalogKey(catalogName)}.$key" }
+            .mapKeys { (key, _) -> if (key.startsWith(ownPrefix)) key else ownPrefix + key }
     throwIf({ sparkSettings.matchesAnyExclusion(filters) }) {
         ExcludedItemException("Catalog `$catalogName` is excluded from indexing due to properties matching.")
     }
