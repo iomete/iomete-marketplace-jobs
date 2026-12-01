@@ -96,6 +96,42 @@ class RulesHelperTest {
     }
 
     @Test
+    fun `enforceCatalogExclusionRules keeps a full-key rule when the default checks the same property`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(
+                filterByProperties = mapOf("spark.sql.catalog.sales.iomete.governance.index" to "true")
+            ),
+            defaultRule = DefaultRule(filterByProperties = mapOf("iomete.governance.index" to "false")),
+        )
+
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules(
+                "sales", mapOf("spark.sql.catalog.sales.iomete.governance.index" to "true")
+            )
+        }
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules(
+                "sales", mapOf("spark.sql.catalog.sales.iomete.governance.index" to "false")
+            )
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules keeps a catalog rule when the default gives the same key another value`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(filterByProperties = mapOf("x" to "true")),
+            defaultRule = DefaultRule(filterByProperties = mapOf("x" to "false")),
+        )
+
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules("cat", mapOf("spark.sql.catalog.cat.x" to "true"))
+        }
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules("cat", mapOf("spark.sql.catalog.cat.x" to "false"))
+        }
+    }
+
+    @Test
     fun `enforceSchemaExclusionRules should throw exception for matching properties`() {
         val exclusionRules = ExclusionRules(schemas = GeneralFilter(filterByProperties = mapOf("key" to "value")))
         val schema = "excluded_schema"
