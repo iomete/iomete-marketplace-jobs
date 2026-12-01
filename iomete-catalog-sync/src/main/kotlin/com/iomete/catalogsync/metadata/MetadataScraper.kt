@@ -63,7 +63,7 @@ class MetadataScraper(
         catalogsToSync()
             .mapNotNull { catalog ->
                 ignoreExcluded {
-                    exclusionRules.enforceCatalogExclusionRules(catalog)
+                    exclusionRules.enforceCatalogExclusionRules(catalog.name, sparkSettingsOf(catalog))
                     catalog // keep it if not excluded
                 }
             }.forEach { catalog ->
@@ -164,6 +164,14 @@ class MetadataScraper(
             }
         }
     }
+
+    /**
+     * The Spark settings the job opens [catalog] with, as [SparkSessionProvider.getSession] picks them: the launch
+     * settings for a catalog the job was launched with, otherwise the ones iom-core lists. Owned catalogs come
+     * without settings, and a private domain's job syncs only its launch catalogs.
+     */
+    private fun sparkSettingsOf(catalog: CatalogDetails): Map<String, Any?> =
+        if (sparkSessionProvider.isLaunchCatalog(catalog.name)) sparkSessionProvider.launchSettings() else catalog.sparkProperties
 
     /** Older iom-core has no domain lookup and no private domains, so a 404 reads as not private. */
     private fun isPrivateDomain(): Boolean {

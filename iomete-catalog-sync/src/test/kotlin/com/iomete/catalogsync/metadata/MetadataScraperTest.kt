@@ -50,6 +50,8 @@ class MetadataScraperTest {
         mockTableMetadataExtractor = mockk()
 
         every { mockSparkSessionProvider.getSession(any()) } returns mockSparkSession
+        every { mockSparkSessionProvider.isLaunchCatalog(any()) } returns false
+        every { mockSparkSessionProvider.launchSettings() } returns emptyMap()
         every { mockApplicationConfig.exclusionRules } returns ExclusionRules()
         every { mockSparkSession.sparkContext() } returns mockSparkContext
         every { mockSparkContext.applicationId() } returns "app-test-123"
@@ -355,6 +357,66 @@ class MetadataScraperTest {
             mockCatalogServiceClient.indexCatalog(match { it.catalog == "owned" && it.storageEndpoint == "http://minio:9000" })
         }
         verify(exactly = 0) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "not_launched" }) }
+    }
+
+    @Test
+    fun `a catalog iom-core lists with the governance flag off is skipped`() {
+        val flagged = CatalogDetails(
+            name = "flagged",
+            type = listOf("iceberg"),
+            sparkProperties = mapOf("spark.sql.catalog.flagged.iomete.governance.index" to "false"),
+        )
+        every { mockCoreServiceClient.catalogs() } returns listOf(flagged, testCatalog)
+        every { mockSparkMetadataReader.getSchemas(mockSparkSession, "test_catalog") } returns emptyList()
+        every { mockCatalogServiceClient.indexCatalog(any()) } returns mockk()
+
+        scraper.run()
+
+        verify(exactly = 0) { mockSparkSessionProvider.getSession(match { it.name == "flagged" }) }
+        verify(exactly = 0) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "flagged" }) }
+        verify(exactly = 1) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "test_catalog" }) }
+    }
+
+    @Test
+    fun `a private domain skips an owned catalog launched with the governance flag off`() {
+        val flagged = CatalogDetails(name = "flagged", type = listOf("iceberg"))
+        val owned = CatalogDetails(name = "owned", type = listOf("iceberg"))
+        every { mockCoreServiceClient.domain("private-a") } returns CoreClient.Domain(isPrivate = true)
+        every { mockCoreServiceClient.ownedCatalogs("private-a") } returns CoreClient.OwnedCatalogs(listOf(flagged, owned))
+        every { mockSparkSessionProvider.isLaunchCatalog(any()) } returns true
+        every { mockSparkSessionProvider.launchSettings() } returns mapOf(
+            "spark.sql.catalog.flagged" to "org.apache.iceberg.spark.SparkCatalog",
+            "spark.sql.catalog.flagged.iomete.governance.index" to "false",
+            "spark.sql.catalog.owned" to "org.apache.iceberg.spark.SparkCatalog",
+        )
+        every { mockSparkMetadataReader.getSchemas(mockSparkSession, "owned") } returns emptyList()
+        every { mockCatalogServiceClient.indexCatalog(any()) } returns mockk()
+
+        scraperIn("private-a").run()
+
+        verify(exactly = 0) { mockSparkSessionProvider.getSession(match { it.name == "flagged" }) }
+        verify(exactly = 0) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "flagged" }) }
+        verify(exactly = 1) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "owned" }) }
+    }
+
+    @Test
+    fun `a launch catalog is matched against the launch settings it is opened with`() {
+        val launched = CatalogDetails(
+            name = "launched",
+            type = listOf("iceberg"),
+            sparkProperties = mapOf("spark.sql.catalog.launched.iomete.governance.index" to "false"),
+        )
+        every { mockCoreServiceClient.catalogs() } returns listOf(launched)
+        every { mockSparkSessionProvider.isLaunchCatalog("launched") } returns true
+        every { mockSparkSessionProvider.launchSettings() } returns mapOf(
+            "spark.sql.catalog.launched" to "org.apache.iceberg.spark.SparkCatalog",
+        )
+        every { mockSparkMetadataReader.getSchemas(mockSparkSession, "launched") } returns emptyList()
+        every { mockCatalogServiceClient.indexCatalog(any()) } returns mockk()
+
+        scraper.run()
+
+        verify(exactly = 1) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "launched" }) }
     }
 
     @Test

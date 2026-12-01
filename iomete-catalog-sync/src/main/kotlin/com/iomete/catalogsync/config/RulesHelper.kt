@@ -1,7 +1,7 @@
 package com.iomete.catalogsync.config
 
-import com.iomete.catalogsync.CoreClient.CatalogDetails
 import com.iomete.catalogsync.metadata.MetadataScraper
+import com.iomete.catalogsync.sparkCatalogKey
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 
@@ -21,14 +21,23 @@ inline fun <T> ignoreExcluded(block: () -> T): T? =
 fun Map<String, Any?>.matchesAnyExclusion(exclusionRules: Map<String, String>): Boolean =
     exclusionRules.any { (key, value) -> this[key] == value }
 
-fun ExclusionRules.enforceCatalogExclusionRules(catalog: CatalogDetails) {
-    throwIf({ catalog.name in catalogs.names }) {
-        ExcludedItemException("Catalog `${catalog.name}` is excluded from indexing due to name matching.")
+/**
+ * Skips a catalog by name, or by a property in [sparkSettings], the settings the job opens it with. Spark holds a
+ * catalog's properties under its own key, so a rule's key is looked up there.
+ */
+fun ExclusionRules.enforceCatalogExclusionRules(
+    catalogName: String,
+    sparkSettings: Map<String, Any?>,
+) {
+    throwIf({ catalogName in catalogs.names }) {
+        ExcludedItemException("Catalog `$catalogName` is excluded from indexing due to name matching.")
     }
 
-    val filters = catalogs.filterByProperties + defaultRule.filterByProperties
-    throwIf({ catalog.sparkProperties.matchesAnyExclusion(filters) }) {
-        ExcludedItemException("Catalog `${catalog.name}` is excluded from indexing due to properties matching.")
+    val filters =
+        (catalogs.filterByProperties + defaultRule.filterByProperties)
+            .mapKeys { (key, _) -> "${sparkCatalogKey(catalogName)}.$key" }
+    throwIf({ sparkSettings.matchesAnyExclusion(filters) }) {
+        ExcludedItemException("Catalog `$catalogName` is excluded from indexing due to properties matching.")
     }
 }
 
