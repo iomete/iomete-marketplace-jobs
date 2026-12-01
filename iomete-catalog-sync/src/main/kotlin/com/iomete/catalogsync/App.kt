@@ -8,6 +8,7 @@ import jakarta.inject.Inject
 import jakarta.inject.Singleton
 import org.apache.spark.sql.SparkSession
 import org.slf4j.LoggerFactory
+import scala.collection.JavaConverters
 
 @QuarkusMain
 class App : QuarkusApplication {
@@ -31,6 +32,11 @@ class App : QuarkusApplication {
     }
 }
 
+/** Spark's key for a catalog. Its own settings, saved catalog properties among them, sit under `<key>.<setting>`. */
+fun sparkCatalogKey(catalogName: String): String = "spark.sql.catalog.$catalogName"
+
+fun SparkSession.settings(): Map<String, String> = JavaConverters.mapAsJavaMap(conf().all)
+
 @Singleton
 class SparkSessionProvider {
     private val logger = LoggerFactory.getLogger(this::class.java)
@@ -43,7 +49,10 @@ class SparkSessionProvider {
             .orCreate
 
     /** Whether the job was launched with settings for [catalogName]. */
-    fun isLaunchCatalog(catalogName: String): Boolean = sparkSession.conf().contains("spark.sql.catalog.$catalogName")
+    fun isLaunchCatalog(catalogName: String): Boolean = sparkSession.conf().contains(sparkCatalogKey(catalogName))
+
+    /** The Spark settings the job was launched with, holding each launch catalog's own settings. */
+    fun launchSettings(): Map<String, String> = sparkSession.settings()
 
     fun getSession(catalog: CoreClient.CatalogDetails): SparkSession {
         val session =

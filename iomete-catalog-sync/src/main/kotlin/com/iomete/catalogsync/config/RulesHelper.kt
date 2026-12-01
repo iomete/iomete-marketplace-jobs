@@ -1,7 +1,7 @@
 package com.iomete.catalogsync.config
 
-import com.iomete.catalogsync.CoreClient.CatalogDetails
 import com.iomete.catalogsync.metadata.MetadataScraper
+import com.iomete.catalogsync.sparkCatalogKey
 import org.slf4j.Logger
 import org.slf4j.LoggerFactory
 
@@ -21,14 +21,28 @@ inline fun <T> ignoreExcluded(block: () -> T): T? =
 fun Map<String, Any?>.matchesAnyExclusion(exclusionRules: Map<String, String>): Boolean =
     exclusionRules.any { (key, value) -> this[key] == value }
 
-fun ExclusionRules.enforceCatalogExclusionRules(catalog: CatalogDetails) {
-    throwIf({ catalog.name in catalogs.names }) {
-        ExcludedItemException("Catalog `${catalog.name}` is excluded from indexing due to name matching.")
+/**
+ * Skips a catalog by name, or by a property in [sparkSettings], the settings the job opens it with. Spark holds a
+ * catalog's properties under its own key, so a rule's key is looked up there. A rule may also give the full Spark
+ * key; one naming another catalog never matches this one.
+ */
+fun ExclusionRules.enforceCatalogExclusionRules(
+    catalogName: String,
+    sparkSettings: Map<String, Any?>,
+) {
+    throwIf({ catalogName in catalogs.names }) {
+        ExcludedItemException("Catalog `$catalogName` is excluded from indexing due to name matching.")
     }
 
-    val filters = catalogs.filterByProperties + defaultRule.filterByProperties
-    throwIf({ catalog.sparkProperties.matchesAnyExclusion(filters) }) {
-        ExcludedItemException("Catalog `${catalog.name}` is excluded from indexing due to properties matching.")
+    // Each rule checked on its own: merged into one map, a default for the same property would replace a config rule
+    val catalogKey = sparkCatalogKey(catalogName)
+    val ownKey = { key: String -> if (key == catalogKey || key.startsWith("$catalogKey.")) key else "$catalogKey.$key" }
+    val rules = catalogs.filterByProperties.entries + defaultRule.filterByProperties.entries
+    val matched = rules.firstOrNull { (key, value) -> sparkSettings[ownKey(key)] == value }
+    throwIf({ matched != null }) {
+        ExcludedItemException(
+            "Catalog `$catalogName` is excluded from indexing due to properties matching: ${matched?.key}=${matched?.value}.",
+        )
     }
 }
 

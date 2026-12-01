@@ -1,6 +1,5 @@
 package com.iomete.catalogsync.config
 
-import com.iomete.catalogsync.CoreClient
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
@@ -11,20 +10,16 @@ class RulesHelperTest {
     @Test
     fun `enforceCatalogExclusionRules should throw exception for excluded catalog name`() {
         val exclusionRules = ExclusionRules(catalogs = CatalogExclusionRule(names = listOf("excluded_catalog")))
-        val catalog = CoreClient.CatalogDetails(name = "excluded_catalog", type = emptyList())
-
         assertThrows<ExcludedItemException> {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules("excluded_catalog", emptyMap())
         }
     }
 
     @Test
     fun `enforceCatalogExclusionRules should not throw exception for non-excluded catalog`() {
         val exclusionRules = ExclusionRules(catalogs = CatalogExclusionRule(names = listOf("excluded_catalog")))
-        val catalog = CoreClient.CatalogDetails(name = "included_catalog", type = emptyList())
-
         assertDoesNotThrow {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules("included_catalog", emptyMap())
         }
     }
 
@@ -35,15 +30,136 @@ class RulesHelperTest {
                 filterByProperties = mapOf("key" to "value")
             )
         )
-        val catalog = CoreClient.CatalogDetails(
-            name = "test_catalog",
-            type = emptyList(),
-            sparkProperties = mapOf("key" to "value")
+        val settings = mapOf("spark.sql.catalog.test_catalog.key" to "value")
+
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules("test_catalog", settings)
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules does not match a key outside the catalog's own settings`() {
+        val exclusionRules = ExclusionRules(catalogs = CatalogExclusionRule(filterByProperties = mapOf("key" to "value")))
+
+        assertDoesNotThrow {
+            exclusionRules.enforceCatalogExclusionRules("sales", mapOf("key" to "value"))
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules does not match another catalog's property`() {
+        val exclusionRules = ExclusionRules(catalogs = CatalogExclusionRule(filterByProperties = mapOf("key" to "value")))
+
+        assertDoesNotThrow {
+            exclusionRules.enforceCatalogExclusionRules("sales", mapOf("spark.sql.catalog.finance.key" to "value"))
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules matches a rule given with the catalog's full Spark key`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(filterByProperties = mapOf("spark.sql.catalog.sales.key" to "value"))
         )
 
         assertThrows<ExcludedItemException> {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules("sales", mapOf("spark.sql.catalog.sales.key" to "value"))
         }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules does not apply a full-key rule for another catalog`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(filterByProperties = mapOf("spark.sql.catalog.finance.key" to "value"))
+        )
+        val settings = mapOf(
+            "spark.sql.catalog.sales.key" to "value",
+            "spark.sql.catalog.finance.key" to "value",
+        )
+
+        assertDoesNotThrow {
+            exclusionRules.enforceCatalogExclusionRules("sales", settings)
+        }
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules("finance", settings)
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules does not apply a full-key rule for a catalog whose name starts with this one's`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(filterByProperties = mapOf("spark.sql.catalog.sales_eu.key" to "value"))
+        )
+
+        assertDoesNotThrow {
+            exclusionRules.enforceCatalogExclusionRules("sales", mapOf("spark.sql.catalog.sales_eu.key" to "value"))
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules keeps a full-key rule when the default checks the same property`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(
+                filterByProperties = mapOf("spark.sql.catalog.sales.iomete.governance.index" to "true")
+            ),
+            defaultRule = DefaultRule(filterByProperties = mapOf("iomete.governance.index" to "false")),
+        )
+
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules(
+                "sales", mapOf("spark.sql.catalog.sales.iomete.governance.index" to "true")
+            )
+        }
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules(
+                "sales", mapOf("spark.sql.catalog.sales.iomete.governance.index" to "false")
+            )
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules keeps a catalog rule when the default gives the same key another value`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(filterByProperties = mapOf("x" to "true")),
+            defaultRule = DefaultRule(filterByProperties = mapOf("x" to "false")),
+        )
+
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules("cat", mapOf("spark.sql.catalog.cat.x" to "true"))
+        }
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules("cat", mapOf("spark.sql.catalog.cat.x" to "false"))
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules matches a rule on the catalog's own Spark key`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(
+                filterByProperties = mapOf("spark.sql.catalog.pg" to "org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog")
+            )
+        )
+        val settings = mapOf("spark.sql.catalog.pg" to "org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog")
+
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules("pg", settings)
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules names the matched rule in the exclusion message`() {
+        val exclusionRules = ExclusionRules(
+            defaultRule = DefaultRule(filterByProperties = mapOf("iomete.governance.index" to "false"))
+        )
+
+        val error = assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules(
+                "sales", mapOf("spark.sql.catalog.sales.iomete.governance.index" to "false")
+            )
+        }
+        assertEquals(
+            "Catalog `sales` is excluded from indexing due to properties matching: iomete.governance.index=false.",
+            error.message,
+        )
     }
 
     @Test
@@ -75,16 +191,12 @@ class RulesHelperTest {
                 filterByProperties = mapOf("iomete.governance.index" to "false")
             )
         )
-        val catalog = CoreClient.CatalogDetails(
-            name = "test_catalog",
-            type = emptyList(),
-            sparkProperties = mapOf("iomete.governance.index" to "false")
-        )
+        val settings = mapOf("spark.sql.catalog.test_catalog.iomete.governance.index" to "false")
         val schemaProps = mapOf("iomete.governance.index" to "false")
         val tableProps = mapOf("iomete.governance.index" to "false")
 
         assertThrows<ExcludedItemException>("Catalog should be excluded by default rule") {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules("test_catalog", settings)
         }
 
         assertThrows<ExcludedItemException>("Schema should be excluded by default rule") {
@@ -118,30 +230,24 @@ class RulesHelperTest {
     @Test
     fun `enforceCatalogExclusionRules is case-sensitive for names`() {
         val exclusionRules = ExclusionRules(catalogs = CatalogExclusionRule(names = listOf("excluded_catalog")))
-        val catalog = CoreClient.CatalogDetails(name = "Excluded_Catalog", type = emptyList())
-
         assertDoesNotThrow {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules("Excluded_Catalog", emptyMap())
         }
     }
 
     @Test
     fun `enforceCatalogExclusionRules with empty names list does not exclude`() {
         val exclusionRules = ExclusionRules(catalogs = CatalogExclusionRule(names = emptyList()))
-        val catalog = CoreClient.CatalogDetails(name = "any_catalog", type = emptyList())
-
         assertDoesNotThrow {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules("any_catalog", emptyMap())
         }
     }
 
     @Test
     fun `enforceCatalogExclusionRules matches any name in the list`() {
         val exclusionRules = ExclusionRules(catalogs = CatalogExclusionRule(names = listOf("first", "second")))
-        val catalog = CoreClient.CatalogDetails(name = "second", type = emptyList())
-
         assertThrows<ExcludedItemException> {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules("second", emptyMap())
         }
     }
 
@@ -150,14 +256,10 @@ class RulesHelperTest {
         val exclusionRules = ExclusionRules(
             catalogs = CatalogExclusionRule(filterByProperties = mapOf("key" to "expected_value"))
         )
-        val catalog = CoreClient.CatalogDetails(
-            name = "cat",
-            type = emptyList(),
-            sparkProperties = mapOf("key" to "different_value")
-        )
+        val settings = mapOf("spark.sql.catalog.cat.key" to "different_value")
 
         assertDoesNotThrow {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules("cat", settings)
         }
     }
 
@@ -166,14 +268,10 @@ class RulesHelperTest {
         val exclusionRules = ExclusionRules(
             catalogs = CatalogExclusionRule(filterByProperties = mapOf("missing_key" to "value"))
         )
-        val catalog = CoreClient.CatalogDetails(
-            name = "cat",
-            type = emptyList(),
-            sparkProperties = mapOf("other_key" to "value")
-        )
+        val settings = mapOf("spark.sql.catalog.cat.other_key" to "value")
 
         assertDoesNotThrow {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules("cat", settings)
         }
     }
 
@@ -184,14 +282,10 @@ class RulesHelperTest {
                 filterByProperties = mapOf("k1" to "v1", "k2" to "v2")
             )
         )
-        val catalog = CoreClient.CatalogDetails(
-            name = "cat",
-            type = emptyList(),
-            sparkProperties = mapOf("k1" to "v1", "k2" to "v2")
-        )
+        val settings = mapOf("spark.sql.catalog.cat.k1" to "v1", "spark.sql.catalog.cat.k2" to "v2")
 
         assertThrows<ExcludedItemException> {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules("cat", settings)
         }
     }
 
@@ -202,14 +296,10 @@ class RulesHelperTest {
                 filterByProperties = mapOf("k1" to "v1", "k2" to "v2")
             )
         )
-        val catalog = CoreClient.CatalogDetails(
-            name = "cat",
-            type = emptyList(),
-            sparkProperties = mapOf("k1" to "v1")
-        )
+        val settings = mapOf("spark.sql.catalog.cat.k1" to "v1")
 
         assertThrows<ExcludedItemException> {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules("cat", settings)
         }
     }
 
@@ -282,16 +372,12 @@ class RulesHelperTest {
 
         // Excluded by default rule
         assertThrows<ExcludedItemException> {
-            exclusionRules.enforceCatalogExclusionRules(
-                CoreClient.CatalogDetails(name = "cat", type = emptyList(), sparkProperties = mapOf("default_key" to "default_val"))
-            )
+            exclusionRules.enforceCatalogExclusionRules("cat", mapOf("spark.sql.catalog.cat.default_key" to "default_val"))
         }
 
         // Excluded by catalog-specific rule
         assertThrows<ExcludedItemException> {
-            exclusionRules.enforceCatalogExclusionRules(
-                CoreClient.CatalogDetails(name = "cat", type = emptyList(), sparkProperties = mapOf("custom" to "exclude"))
-            )
+            exclusionRules.enforceCatalogExclusionRules("cat", mapOf("spark.sql.catalog.cat.custom" to "exclude"))
         }
     }
 
@@ -334,9 +420,7 @@ class RulesHelperTest {
         )
 
         assertThrows<ExcludedItemException> {
-            exclusionRules.enforceCatalogExclusionRules(
-                CoreClient.CatalogDetails(name = "cat", type = emptyList(), sparkProperties = mapOf("governance" to "false"))
-            )
+            exclusionRules.enforceCatalogExclusionRules("cat", mapOf("spark.sql.catalog.cat.governance" to "false"))
         }
     }
 
@@ -347,9 +431,7 @@ class RulesHelperTest {
         )
 
         assertDoesNotThrow {
-            exclusionRules.enforceCatalogExclusionRules(
-                CoreClient.CatalogDetails(name = "cat", type = emptyList(), sparkProperties = mapOf("anything" to "value"))
-            )
+            exclusionRules.enforceCatalogExclusionRules("cat", mapOf("spark.sql.catalog.cat.anything" to "value"))
         }
 
         assertDoesNotThrow {
