@@ -35,12 +35,14 @@ fun ExclusionRules.enforceCatalogExclusionRules(
     }
 
     // Each rule checked on its own: merged into one map, a default for the same property would replace a config rule
-    val ownPrefix = "${sparkCatalogKey(catalogName)}."
+    val catalogKey = sparkCatalogKey(catalogName)
+    val ownKey = { key: String -> if (key == catalogKey || key.startsWith("$catalogKey.")) key else "$catalogKey.$key" }
     val rules = catalogs.filterByProperties.entries + defaultRule.filterByProperties.entries
-    throwIf({
-        rules.any { (key, value) -> sparkSettings[if (key.startsWith(ownPrefix)) key else ownPrefix + key] == value }
-    }) {
-        ExcludedItemException("Catalog `$catalogName` is excluded from indexing due to properties matching.")
+    val matched = rules.firstOrNull { (key, value) -> sparkSettings[ownKey(key)] == value }
+    throwIf({ matched != null }) {
+        ExcludedItemException(
+            "Catalog `$catalogName` is excluded from indexing due to properties matching: ${matched?.key}=${matched?.value}.",
+        )
     }
 }
 

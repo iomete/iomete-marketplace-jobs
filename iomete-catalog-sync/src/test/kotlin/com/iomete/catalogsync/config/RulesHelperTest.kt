@@ -132,6 +132,37 @@ class RulesHelperTest {
     }
 
     @Test
+    fun `enforceCatalogExclusionRules matches a rule on the catalog's own Spark key`() {
+        val exclusionRules = ExclusionRules(
+            catalogs = CatalogExclusionRule(
+                filterByProperties = mapOf("spark.sql.catalog.pg" to "org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog")
+            )
+        )
+        val settings = mapOf("spark.sql.catalog.pg" to "org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog")
+
+        assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules("pg", settings)
+        }
+    }
+
+    @Test
+    fun `enforceCatalogExclusionRules names the matched rule in the exclusion message`() {
+        val exclusionRules = ExclusionRules(
+            defaultRule = DefaultRule(filterByProperties = mapOf("iomete.governance.index" to "false"))
+        )
+
+        val error = assertThrows<ExcludedItemException> {
+            exclusionRules.enforceCatalogExclusionRules(
+                "sales", mapOf("spark.sql.catalog.sales.iomete.governance.index" to "false")
+            )
+        }
+        assertEquals(
+            "Catalog `sales` is excluded from indexing due to properties matching: iomete.governance.index=false.",
+            error.message,
+        )
+    }
+
+    @Test
     fun `enforceSchemaExclusionRules should throw exception for matching properties`() {
         val exclusionRules = ExclusionRules(schemas = GeneralFilter(filterByProperties = mapOf("key" to "value")))
         val schema = "excluded_schema"
