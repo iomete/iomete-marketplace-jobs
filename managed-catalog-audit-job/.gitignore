@@ -1,0 +1,9 @@
+.venv/
+envs.csv
+*.xlsx
+__pycache__/
+*.pyc
+*.csv
+managed_catalog_audit.md
+notes.md
+*.local.md
