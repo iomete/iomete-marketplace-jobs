@@ -7,9 +7,9 @@ plugins {
     id("java")
     id("io.quarkus")
 
-    kotlin("jvm") version "2.4.21"
-    kotlin("plugin.allopen") version "2.4.21"
-    kotlin("plugin.jpa") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
+    kotlin("plugin.allopen") version "2.5.0"
+    kotlin("plugin.jpa") version "2.5.0"
 }
 
 allprojects {
