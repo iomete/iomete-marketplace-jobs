@@ -48,15 +48,6 @@
       }
     },
     {
-      "description": "Same as above, for the notebook scheduler (requires-python ^3.11)",
-      "matchFileNames": [
-        "jupyter-notebook-scheduler/**"
-      ],
-      "constraints": {
-        "python": ">=3.11,<4.0"
-      }
-    },
-    {
       "description": "Keep Scala on the 2.12 line - the jobs build against Spark _2.12 artifacts, and 2.13 is only a minor bump so it is not caught by the no-majors rule",
       "matchPackageNames": [
         "org.scala-lang:scala-library",
