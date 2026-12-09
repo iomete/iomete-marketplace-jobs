@@ -39,6 +39,9 @@ class CleanupFlowHarness(
     sparkHadoopConfiguration: Configuration = CatalogStorageTestHarness.baseHadoopConfiguration(),
     ticker: Ticker = Ticker.SYSTEM,
     snapshotMaxAge: Duration = OWNERSHIP_SNAPSHOT_MAX_AGE,
+    // Most flow tests check the fence's own fresh reads of other storage, so they turn reuse off. Reuse is tested with
+    // the job's default in FenceReadReuseFlowTest.
+    otherStorageReuseMaxAge: Duration = Duration.ZERO,
     realStorageHolds: Boolean = false,
 ) {
     val catalogDiscoveryService: CatalogDiscoveryService = mockk()
@@ -74,6 +77,7 @@ class CleanupFlowHarness(
         every { catalogDiscoveryService.discoverTables(any(), any()) } returns emptyList()
         every { catalogDiscoveryService.catalogsWithUnverifiedVisibility(any()) } returns emptyList()
         every { catalogDiscoveryService.concurrentReadSafe(any()) } returns false
+        every { catalogDiscoveryService.missingNamespaceGaps(any()) } returns null
 
         val excludePathResolver = ExcludePathResolver().also { it.config = config }
         val discovery = storage.discoveryService()
@@ -103,6 +107,7 @@ class CleanupFlowHarness(
                         collector.config = config
                         collector.objectStorageDiscoveryService = discovery
                     }
+                it.otherStorageReuseMaxAge = otherStorageReuseMaxAge
                 it.candidateDeletionGate =
                     CandidateDeletionGate().also { gate ->
                         gate.config = config

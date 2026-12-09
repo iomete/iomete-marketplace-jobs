@@ -14,6 +14,8 @@ import com.iomete.cleanup.untrackedtablefolders.storage.CatalogFileSystemProvide
 import io.mockk.every
 import io.mockk.mockk
 import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import org.apache.hadoop.conf.Configuration
 import org.apache.iceberg.CachingCatalog
 import org.apache.iceberg.Schema
@@ -313,6 +315,76 @@ class CatalogReaderDiscoveryTest {
     }
 
     @Test
+    fun `the tables of a listed database are read without its location, and only from the stores that listed it`() {
+        val hms = hms()
+        hms.database("sales", "s3a://lake/wh/sales.db")
+        hms.table("sales", "orders", "s3a://lake/wh/sales.db/orders")
+        val server = server()
+        server.backend.createNamespace(Namespace.of("analytics"), mapOf("location" to "s3a://lake/wh/analytics"))
+        server.backend.buildTable(TableIdentifier.of("analytics", "clicks"), schema).withLocation("s3a://lake/wh/analytics/clicks").create()
+        val metastore = CountingSource(HmsSource(HmsCatalogReader("spark_catalog", hms.catalog, null)))
+        val rest = CountingSource(rest(server))
+        val service = service(sources = { listOf(metastore, rest) })
+
+        service.visibleDatabaseLocations("spark_catalog")
+        server.requests.clear()
+        val analytics = service.discoverTables("spark_catalog", "analytics")
+        val sales = service.discoverTables("spark_catalog", "sales")
+
+        assertEquals(listOf("s3a://lake/wh/analytics/clicks"), analytics.mapNotNull { it.location })
+        assertEquals(listOf("s3a://lake/wh/sales.db/orders"), sales.mapNotNull { it.location })
+        assertEquals(listOf(listOf("sales")), metastore.reads)
+        assertEquals(listOf(listOf("analytics")), rest.reads)
+        // The listing already gave each namespace's location, so it is not asked for again.
+        assertTrue(server.requests.none { it.path == "namespaces/analytics" || it.path == "namespaces/sales" }, server.requests.map { it.path }.toString())
+    }
+
+    @Test
+    fun `a store whose listing could hide a database is still asked for its tables`() {
+        val complete = CountingSource(FakeSource(namespaces = listOf(listOf("a"), listOf("a", "b")), database = namespaceRead(listOf("a", "b"))))
+        val partial =
+            CountingSource(
+                FakeSource(
+                    namespaces = listOf(listOf("a")),
+                    database = namespaceRead(listOf("a", "b"), OwnedLocation(listOf("a", "b", "t"), LocationRole.TABLE, "s3a://lake/wh/a/b/t")),
+                    listingGaps = listOf(ReadGap(listOf("a"), ReadGapKind.FAILED, "list_child_namespaces_failed")),
+                ),
+            )
+        val service = service(sources = { listOf(complete, partial) })
+
+        service.visibleDatabaseLocations("spark_catalog")
+        val tables = service.discoverTables("spark_catalog", "a.b")
+
+        assertEquals(listOf(listOf("a", "b")), partial.reads)
+        assertEquals(listOf("s3a://lake/wh/a/b/t"), tables.mapNotNull { it.location })
+    }
+
+    @Test
+    fun `a REST namespace dropped after the listing fails the table read instead of reading as empty`() {
+        val server = server()
+        server.backend.createNamespace(Namespace.of("analytics"), mapOf("location" to "s3a://lake/wh/analytics"))
+        val service = service(hms(), server)
+
+        service.visibleDatabaseLocations("spark_catalog")
+        server.backend.dropNamespace(Namespace.of("analytics"))
+
+        assertThrows<RuntimeException> { service.discoverTables("spark_catalog", "analytics") }
+    }
+
+    @Test
+    fun `a store asked about a database before its listing was read lists its databases once`() {
+        val hms = hms()
+        hms.database("sales", "s3a://lake/wh/sales.db")
+        val missing = CountingSource(FakeSource(namespaces = listOf(listOf("other")), database = null))
+        val service = service(sources = { listOf(HmsSource(HmsCatalogReader("spark_catalog", hms.catalog, null)), missing) })
+
+        service.discoverDatabase("spark_catalog", "sales")
+        service.discoverTables("spark_catalog", "sales")
+
+        assertEquals(1, missing.listings.get())
+    }
+
+    @Test
     fun `a metastore database without a location never takes the REST catalog's derived folder`() {
         val hms = hms()
         hms.database("sales", "")
@@ -421,17 +493,19 @@ class CatalogReaderDiscoveryTest {
         val service = externalService(server, sparkCatalogClient(server))
 
         val error = assertThrows<IllegalStateException> { service.discoverDatabase("ext", "sales") }
+        val tablesError = assertThrows<IllegalStateException> { service.discoverTables("ext", "sales") }
 
         assertTrue("missing_namespace_listed_views" in error.message.orEmpty(), error.message)
+        assertTrue("missing_namespace_listed_views" in tablesError.message.orEmpty(), tablesError.message)
     }
 
     @Test
-    fun `an external REST namespace without a location has no known folder`() {
+    fun `an external REST namespace without a location is read as having no folder of its own`() {
         val server = externalServer()
         server.backend.createNamespace(Namespace.of("sales"))
         val service = externalService(server, sparkCatalogClient(server, "view-endpoints-supported" to "true"))
 
-        assertEquals(mapOf("sales" to null), service.visibleDatabaseLocations("ext"))
+        assertEquals(mapOf("sales" to NO_DATABASE_FOLDER), service.visibleDatabaseLocations("ext"))
     }
 
     private fun externalServer(): TestRestCatalogServer {
@@ -532,6 +606,24 @@ class CatalogReaderDiscoveryTest {
 
         override fun readObject(name: List<String>) = CatalogReadResult("spark_catalog", emptyList(), emptyList(), emptyList(), gapsOnObject)
     }
+
+    private class CountingSource(
+        private val inner: CatalogSource,
+    ) : CatalogSource by inner {
+        val reads = CopyOnWriteArrayList<List<String>>()
+        val listings = AtomicInteger()
+
+        override fun readDatabases() = inner.readDatabases().also { listings.incrementAndGet() }
+
+        override fun readDatabase(levels: List<String>) = inner.readDatabase(levels).also { reads += levels }
+
+        override fun readDatabaseTables(levels: List<String>) = inner.readDatabaseTables(levels).also { reads += levels }
+    }
+
+    private fun namespaceRead(
+        levels: List<String>,
+        vararg locations: OwnedLocation,
+    ) = CatalogReadResult("spark_catalog", locations.toList(), emptyList(), emptyList(), emptyList(), listOf(levels))
 
     private fun read(vararg locations: OwnedLocation) =
         CatalogReadResult("spark_catalog", locations.toList(), emptyList(), emptyList(), emptyList(), listOf(listOf("sales")))

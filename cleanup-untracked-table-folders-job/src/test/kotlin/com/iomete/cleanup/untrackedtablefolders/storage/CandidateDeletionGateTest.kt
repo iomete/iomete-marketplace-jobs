@@ -347,17 +347,57 @@ class CandidateDeletionGateTest {
     fun `the snapshot age counts from the start of the read, so a slow read is followed by an earlier read again`() {
         put("orphan_a")
         put("orphan_b")
-        // Measured from its end, the read would be 150 s old before orphan_b, too young to be read again.
+        // Measured from its end, the read would have 150 s left before orphan_b, too much to be read again.
         otherStorage = {
             clock.advance(Duration.ofMinutes(2))
             OtherStorageRecheck(emptyList(), emptyList())
         }
-        expireAfterFolder("$DB/orphan_a", Duration.ofSeconds(150))
+        expireAfterFolder("$DB/orphan_a", OWNERSHIP_SNAPSHOT_MAX_AGE.minusSeconds(150))
 
         val result = gate().deleteCandidates(CATALOG, "analytics", eligible("$DB/orphan_a", "$DB/orphan_b"), emptyList(), fence())
 
         assertEquals(listOf("$DB/orphan_a", "$DB/orphan_b"), result.deletedPaths)
         assertEquals(2, otherStorageReads)
+    }
+
+    // A reused read of other storage makes the snapshot as old as that read. Counted from the fence's own read, it would
+    // look new and no read would come before the first folder.
+    @Test
+    fun `a reused read counts from when it started, so one near the limit is read again before the first folder`() {
+        put("orphan_a")
+        var reads = 0
+        otherStorage = {
+            reads += 1
+            if (reads == 1) {
+                OtherStorageRecheck(emptyList(), emptyList(), reusedReadStartedAt = clock.nanos() - OWNERSHIP_SNAPSHOT_MAX_AGE.minusSeconds(30).toNanos())
+            } else {
+                OtherStorageRecheck(emptyList(), emptyList())
+            }
+        }
+
+        val result = gate().deleteCandidates(CATALOG, "analytics", eligible("$DB/orphan_a"), emptyList(), fence())
+
+        assertNull(result.fence.stop)
+        assertEquals(listOf("$DB/orphan_a"), result.deletedPaths)
+        assertEquals(2, otherStorageReads)
+    }
+
+    // A dev cluster read the other catalogs' storage in 210 s. With the 5 minute limit that left no time to delete
+    // and the run failed every time.
+    @Test
+    fun `a 210 s read of other storage leaves time to delete several slow folders`() {
+        listOf("orphan_a", "orphan_b", "orphan_c", "orphan_d").forEach { put(it) }
+        otherStorage = {
+            clock.advance(Duration.ofSeconds(210))
+            OtherStorageRecheck(emptyList(), emptyList())
+        }
+        InMemoryS3FileSystem.beforeDelete = { clock.advance(Duration.ofSeconds(95)) }
+
+        val result = gate().deleteCandidates(CATALOG, "analytics", eligible("$DB/orphan_a", "$DB/orphan_b", "$DB/orphan_c", "$DB/orphan_d"), emptyList(), fence())
+
+        assertNull(result.fence.stop)
+        assertEquals(listOf("$DB/orphan_a", "$DB/orphan_b", "$DB/orphan_c", "$DB/orphan_d"), result.deletedPaths)
+        assertEquals(1, otherStorageReads)
     }
 
     @Test
@@ -490,7 +530,7 @@ class CandidateDeletionGateTest {
 
         val stop = result.fence.stop!!
         assertEquals(FenceStopCause.RECHECK_TOO_SLOW, stop.cause)
-        assertTrue(stop.message.contains("more than the 150 s a read may use of the 300 s limit"), stop.message)
+        assertTrue(stop.message.contains("more than the 900 s a read may use of the 1800 s limit"), stop.message)
         assertEquals(2, reads)
         assertEquals(listOf("$DB/orphan_a"), result.deletedPaths)
         assertEquals(listOf("$DB/orphan_b"), result.fence.notAttemptedPaths)
@@ -539,7 +579,7 @@ class CandidateDeletionGateTest {
         assertEquals(listOf("$DB/orphan_a/part-0.parquet" to false), InMemoryS3FileSystem.deleteCalls.toList())
     }
 
-    // With 5 minutes and a 30 s margin, a delete starts only while at least 30 s of the snapshot's limit are left.
+    // With a 30 s margin, a delete starts only while at least 30 s of the snapshot's limit are left.
     @Test
     fun `no delete starts with less than the start margin of the snapshot left, and its key stays remaining`() {
         put("orphan_a", "part-0.parquet", "part-1.parquet")
@@ -555,7 +595,7 @@ class CandidateDeletionGateTest {
 
         val stop = result.fence.stop!!
         assertEquals(FenceStopCause.SNAPSHOT_EXPIRED, stop.cause)
-        assertEquals("the ownership snapshot was within 30 s of its 300 s limit during deletion, so no further delete was started", stop.message)
+        assertEquals("the ownership snapshot was within 30 s of its ${OWNERSHIP_SNAPSHOT_MAX_AGE.seconds} s limit during deletion, so no further delete was started", stop.message)
         val partial = result.fence.partialFolder!!
         assertEquals(FolderDeletionOutcome.PARTIAL_STOPPED, partial.outcome)
         assertEquals(listOf("part-0.parquet"), partial.deletedKeys)

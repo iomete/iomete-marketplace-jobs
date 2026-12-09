@@ -7,7 +7,6 @@ import com.iomete.cleanup.untrackedtablefolders.catalog.DiscoveredDatabase
 import com.iomete.cleanup.untrackedtablefolders.catalog.DiscoveredTable
 import com.iomete.cleanup.untrackedtablefolders.config.ApplicationConfig
 import com.iomete.cleanup.untrackedtablefolders.storage.InMemoryS3FileSystem
-import com.iomete.cleanup.untrackedtablefolders.storage.OWNERSHIP_SNAPSHOT_MAX_AGE
 import io.mockk.every
 import org.apache.hadoop.fs.FileSystem
 import org.junit.jupiter.api.AfterEach
@@ -19,6 +18,9 @@ import org.junit.jupiter.api.Test
 import java.time.Duration
 
 private const val Q_CATALOG = "example_catalog"
+
+// The fence works the same at any limit. These steps are sized for 5 minutes, shorter than the job's own limit.
+private val Q_LIMIT: Duration = Duration.ofMinutes(5)
 private const val Q_SALES = "s3a://bucket/lake/sales.db"
 private const val Q_A = "$Q_SALES/orphan_a"
 private const val Q_BIG = "$Q_SALES/orphan_big"
@@ -119,7 +121,7 @@ class ClaimTimingFlowTest {
         return CleanupFlowHarness(
             ApplicationConfig(catalog = Q_CATALOG, databases = listOf("sales"), dryRun = false, deleteEnabled = true),
             ticker = clock,
-            snapshotMaxAge = OWNERSHIP_SNAPSHOT_MAX_AGE,
+            snapshotMaxAge = Q_LIMIT,
         ).also {
             val t1 = DiscoveredTable(Q_CATALOG, "sales", "t1", isTemporary = false, location = "$Q_SALES/t1")
             val late = DiscoveredTable(Q_CATALOG, "sales", "late", isTemporary = false, location = Q_BIG)

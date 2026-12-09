@@ -207,7 +207,11 @@ class CleanupAuditDiagnosticDetailsBuilder {
     fun tooNewDetails(tooNewPaths: List<String>): Map<String, String> = countedPathSample(HeldFolders.TOO_NEW, tooNewPaths).toMap()
 
     fun storageHoldDetails(holds: StorageHolds): Map<String, String> =
-        holds.pathsByReason.entries.flatMap { (reason, paths) -> countedPathSample(reason.code, paths) }.toMap()
+        holds.pathsByReason.entries.flatMap { (reason, paths) -> countedPathSample(reason.code, paths) }.toMap() +
+            listOfNotNull(
+                holds.earliestConfirmation?.let { "awaiting_confirmation_earliest_deletion" to it.toString() },
+                holds.confirmationNotStarted.takeIf { it > 0 }?.let { "awaiting_confirmation_not_started_count" to it.toString() },
+            )
 
     // One place for every reason a folder with no verified owner was kept; each reason's own keys list the folders.
     fun heldFolderDetails(held: HeldFolders): Map<String, String> =
@@ -233,6 +237,24 @@ class CleanupAuditDiagnosticDetailsBuilder {
             "configured_older_than_hours" to configuredOlderThanHours.toString(),
             "deletion_min_age_hours" to DELETION_MIN_AGE_HOURS.toString(),
         )
+
+    // The operator's statements that widen what the run may delete, so every row shows them.
+    fun operatorStatementDetails(
+        assumeCompleteCatalogs: List<String>,
+        deletePlainOutputFolders: Boolean,
+        cleanRootsWithoutVisibleTables: Boolean = false,
+    ): Map<String, String> =
+        buildMap {
+            if (assumeCompleteCatalogs.isNotEmpty()) {
+                put("assumed_complete_catalogs", assumeCompleteCatalogs.sorted().joinToString(","))
+            }
+            if (deletePlainOutputFolders) {
+                put("delete_plain_output_folders", "true")
+            }
+            if (cleanRootsWithoutVisibleTables) {
+                put("clean_roots_without_visible_tables", "true")
+            }
+        }
 
     fun wouldBeHeldByDeletionFloorDetails(paths: List<String>): Map<String, String> =
         countedPathSample("would_be_held_by_deletion_floor", paths).toMap()

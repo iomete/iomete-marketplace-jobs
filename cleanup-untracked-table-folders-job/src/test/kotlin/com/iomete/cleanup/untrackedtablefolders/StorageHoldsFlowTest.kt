@@ -8,6 +8,7 @@ import com.iomete.cleanup.untrackedtablefolders.audit.CleanupAuditRecord
 import com.iomete.cleanup.untrackedtablefolders.candidate.LiveIcebergTable
 import com.iomete.cleanup.untrackedtablefolders.catalog.DiscoveredDatabase
 import com.iomete.cleanup.untrackedtablefolders.catalog.DiscoveredTable
+import com.iomete.cleanup.untrackedtablefolders.catalog.NO_DATABASE_FOLDER
 import com.iomete.cleanup.untrackedtablefolders.catalog.readers.LiveIcebergObject
 import com.iomete.cleanup.untrackedtablefolders.config.ApplicationConfig
 import com.iomete.cleanup.untrackedtablefolders.storage.InMemoryS3FileSystem
@@ -15,6 +16,7 @@ import io.mockk.every
 import io.mockk.verify
 import java.time.Duration
 import java.time.Instant
+import java.time.temporal.ChronoUnit
 import org.apache.hadoop.fs.FileSystem
 import org.apache.iceberg.DataFiles
 import org.apache.iceberg.FileFormat
@@ -45,6 +47,10 @@ class StorageHoldsFlowTest {
     private var sessionCatalogs: Map<String, List<String>> = emptyMap()
     private var farUnreadable = false
     private var unverifiedCatalogs: List<String> = emptyList()
+    private var farLocation: String? = "s3a://far-bucket/lake/remote.db"
+    private var farTables: List<DiscoveredTable> = emptyList()
+    private var assumeComplete: List<String> = emptyList()
+    private var deletePlainOutput = false
 
     @BeforeEach
     fun setUp() {
@@ -136,6 +142,26 @@ class StorageHoldsFlowTest {
     }
 
     @Test
+    fun `the report names when the first folder awaiting confirmation can be deleted`() {
+        putFolder("$DB/scratch", "_temporary/0/part-00000")
+        putFolder("$DB/scratch_new", "_temporary/0/part-00000")
+        val first = flow(dryRun = true, history = emptyList()).also { it.run() }
+        assertEquals("2", first.auditRecords.single().diagnosticDetails["awaiting_confirmation_not_started_count"])
+        assertNull(first.auditRecords.single().diagnosticDetails["awaiting_confirmation_earliest_deletion"])
+        InMemoryS3FileSystem.putFile(ENDPOINT, "$DB/scratch_new/_temporary/0/part-00001", 1)
+        val ended = Instant.now().minus(Duration.ofHours(30)).truncatedTo(ChronoUnit.SECONDS)
+
+        val second = flow(dryRun = false, history = listOf(stored(first.auditRecords.single(), Duration.ZERO).copy(endTime = ended))).also { it.run() }
+
+        val details = second.auditRecords.single().diagnosticDetails
+        assertEquals(ended.plus(Duration.ofHours(72)).toString(), details["awaiting_confirmation_earliest_deletion"])
+        assertEquals("1", details["awaiting_confirmation_not_started_count"])
+        val lines = second.summaryLines()
+        assertTrue(lines.any { "can be deleted by a run that lists it after ${ended.plus(Duration.ofHours(72))}" in it }, lines.joinToString("\n"))
+        assertTrue(lines.any { "1 of these were not yet seen by a SUCCESS run" in it }, lines.joinToString("\n"))
+    }
+
+    @Test
     fun `a folder that changed since the earlier run is not confirmed`() {
         putFolder("$DB/scratch", "_temporary/0/part-00000")
 
@@ -153,6 +179,42 @@ class StorageHoldsFlowTest {
 
         assertHeld(second, "data_only_unknown_provenance", "$DB/output")
         assertTrue(second.objectExists("$DB/output/part-00000-1a2b.snappy.parquet"))
+    }
+
+    @Test
+    fun `plain Spark output is deleted after confirmation when the operator opts in`() {
+        putFolder("$DB/output", "part-00000-1a2b.snappy.parquet", "_SUCCESS")
+        deletePlainOutput = true
+
+        val (first, second) = confirmedRuns()
+
+        assertTrue(first.auditRecords.single().deletedFolders.isEmpty())
+        assertEquals(listOf("$DB/output"), second.auditRecords.single().deletedFolders)
+        assertEquals("true", second.auditRecords.single().diagnosticDetails["delete_plain_output_folders"])
+    }
+
+    @Test
+    fun `the plain output opt-in still waits for the 72 hour confirmation`() {
+        putFolder("$DB/output", "part-00000-1a2b.snappy.parquet", "_SUCCESS")
+        deletePlainOutput = true
+
+        val (_, second) = confirmedRuns(age = Duration.ofHours(1))
+
+        assertTrue(second.auditRecords.single().deletedFolders.isEmpty())
+        assertTrue(second.objectExists("$DB/output/part-00000-1a2b.snappy.parquet"))
+    }
+
+    @Test
+    fun `the plain output opt-in doesn't release other data-only files or format state`() {
+        putFolder("$DB/other", "part-0.parquet")
+        putFolder("$DB/delta", "_delta_log/00000000000000000000.json", "part-00000-a.parquet")
+        deletePlainOutput = true
+
+        val (_, second) = confirmedRuns()
+
+        assertTrue(second.auditRecords.single().deletedFolders.isEmpty())
+        assertTrue(second.objectExists("$DB/other/part-0.parquet"))
+        assertTrue(second.objectExists("$DB/delta/_delta_log/00000000000000000000.json"))
     }
 
     @Test
@@ -197,6 +259,13 @@ class StorageHoldsFlowTest {
         val (_, second) = confirmedRuns()
 
         assertHeld(second, "live_tables_incomplete", "$DB/dropped", "$DB/scratch")
+        // The live tables are an ownership check that did not finish, so the report must not say every one passed.
+        val lines = second.summaryLines()
+        assertFalse(lines.any { "passed every ownership" in it }, lines.joinToString("\n"))
+        assertTrue(
+            "  These folders are not at the location of any visible table, and they passed the age check." in lines,
+            lines.joinToString("\n"),
+        )
     }
 
     @Test
@@ -263,6 +332,35 @@ class StorageHoldsFlowTest {
     }
 
     @Test
+    fun `a catalog the operator states is complete stops the visibility hold, and its tables still protect`() {
+        putMetadataFolder("dropped", """{"format-version":2,"table-uuid":"u1","location":"$DB/dropped"}""")
+        putMetadataFolder("moved", """{"format-version":2,"table-uuid":"u2","location":"$DB/moved"}""")
+        sessionCatalogs = mapOf(CATALOG to listOf(WAREHOUSE), "far" to listOf("s3a://far-bucket/lake"))
+        unverifiedCatalogs = listOf("far")
+        assumeComplete = listOf("far")
+        farTables = listOf(DiscoveredTable("far", "remote", "table-9", isTemporary = false, location = "$DB/moved"))
+
+        val (_, second) = confirmedRuns()
+
+        val record = second.auditRecords.single()
+        assertEquals(listOf("$DB/dropped"), record.deletedFolders)
+        assertTrue(second.objectExists("$DB/moved/metadata/v1.metadata.json"))
+        assertEquals("far", record.diagnosticDetails["assumed_complete_catalogs"])
+    }
+
+    @Test
+    fun `stating one catalog complete doesn't release the hold another catalog causes`() {
+        putMetadataFolder("dropped", """{"format-version":2,"table-uuid":"u1","location":"$DB/dropped"}""")
+        sessionCatalogs = mapOf(CATALOG to listOf(WAREHOUSE), "far" to listOf("s3a://far-bucket/lake"))
+        unverifiedCatalogs = listOf(CATALOG, "far")
+        assumeComplete = listOf("far")
+
+        val (_, second) = confirmedRuns()
+
+        assertHeld(second, "catalog_visibility_unverified", "$DB/dropped")
+    }
+
+    @Test
     fun `the same folders are deleted when every catalog's visibility is established`() {
         putMetadataFolder("dropped", """{"format-version":2,"table-uuid":"u1","location":"$DB/dropped"}""")
         putFolder("$DB/scratch", "_temporary/0/part-00000")
@@ -285,6 +383,35 @@ class StorageHoldsFlowTest {
         assertTrue(second.auditRecords.single().deletedFolders.isEmpty())
         assertTrue(second.objectExists("$DB/dropped/metadata/v1.metadata.json"))
         assertTrue(second.objectExists("$DB/scratch/_temporary/0/part-00000"))
+    }
+
+    // An external REST catalog may state no location for a namespace. It was read, so it doesn't stop the run, and the
+    // tables in it still keep their folders.
+    @Test
+    fun `a namespace another catalog read without a location of its own doesn't block, and its tables still protect`() {
+        putMetadataFolder("dropped", """{"format-version":2,"table-uuid":"u1","location":"$DB/dropped"}""")
+        putMetadataFolder("moved", """{"format-version":2,"table-uuid":"u2","location":"$DB/moved"}""")
+        sessionCatalogs = mapOf(CATALOG to listOf(WAREHOUSE), "far" to listOf("s3a://far-bucket/lake"))
+        farLocation = NO_DATABASE_FOLDER
+        farTables = listOf(DiscoveredTable("far", "remote", "table-9", isTemporary = false, location = "$DB/moved"))
+
+        val (_, second) = confirmedRuns()
+
+        assertEquals(listOf("$DB/dropped"), second.auditRecords.single().deletedFolders)
+        assertTrue(second.objectExists("$DB/moved/metadata/v1.metadata.json"))
+    }
+
+    @Test
+    fun `a namespace whose location another catalog could not read still blocks`() {
+        putMetadataFolder("dropped", """{"format-version":2,"table-uuid":"u1","location":"$DB/dropped"}""")
+        sessionCatalogs = mapOf(CATALOG to listOf(WAREHOUSE), "far" to listOf("s3a://far-bucket/lake"))
+        farLocation = null
+
+        val (_, second) = confirmedRuns()
+
+        assertTrue(second.auditRecords.single().deletedFolders.isEmpty())
+        assertEquals("other_database_storage_unknown", second.auditRecords.single().statusReason)
+        assertTrue(second.objectExists("$DB/dropped/metadata/v1.metadata.json"))
     }
 
     @Test
@@ -359,6 +486,54 @@ class StorageHoldsFlowTest {
         assertHeld(flow, "confirmation_history_unreadable", "$DB/scratch")
         assertNull(flow.auditRecords.single().prevRunId)
         assertTrue(flow.objectExists("$DB/scratch/_temporary/0/part-00000"))
+    }
+
+    // A stop before the first delete, such as a slow read, sends no delete. It keeps the confirmation of earlier runs.
+    @Test
+    fun `a deletion run that stops before its first delete keeps the 72 hour confirmation for the next run`() {
+        putFolder("$DB/scratch", "_temporary/0/part-00000")
+        val (first, second) = confirmedRuns(beforeSecond = ::stopAtFenceReread)
+        val stopped = second.auditRecords.single()
+        assertEquals("BLOCKED" to "deletion_stopped_before_first_delete", stopped.status to stopped.statusReason)
+        assertEquals(first.auditRecords.single().runId, stopped.prevRunId)
+        assertTrue(second.objectExists("$DB/scratch/_temporary/0/part-00000"))
+
+        val third = flow(dryRun = false, history = historyAfterStop(first, second)).also { it.run() }
+
+        assertEquals(listOf("$DB/scratch"), third.auditRecords.single().deletedFolders)
+        assertEquals(stopped.runId, third.auditRecords.single().prevRunId)
+    }
+
+    // The other half of the rule: a real change to the folder still starts the wait again.
+    @Test
+    fun `a folder that changes after a stopped run is held again`() {
+        putFolder("$DB/scratch", "_temporary/0/part-00000")
+        val (first, second) = confirmedRuns(beforeSecond = ::stopAtFenceReread)
+        putFolder("$DB/scratch", "_temporary/0/part-00001")
+
+        val third = flow(dryRun = false, history = historyAfterStop(first, second)).also { it.run() }
+
+        assertHeld(third, "awaiting_confirmation", "$DB/scratch")
+        assertTrue(third.objectExists("$DB/scratch/_temporary/0/part-00000"))
+    }
+
+    // The fence reads this database again right before the first delete. Here that read fails.
+    private fun stopAtFenceReread(flow: CleanupFlowHarness) {
+        val database = flow.catalogDiscoveryService.discoverDatabase(CATALOG, "a")
+        every { flow.catalogDiscoveryService.discoverDatabase(CATALOG, "a") } returns database andThenThrows IllegalStateException("read timed out")
+    }
+
+    // What the third run reads: the stopped run's final and intent rows one hour ago, and the dry run 73 hours ago.
+    private fun historyAfterStop(
+        first: CleanupFlowHarness,
+        second: CleanupFlowHarness,
+    ): List<AuditHistoryRow> {
+        assertEquals(1, second.intentRecords.size)
+        return listOf(
+            stored(second.auditRecords.single(), Duration.ofHours(1)),
+            stored(second.intentRecords.single(), Duration.ofMinutes(61)),
+            stored(first.auditRecords.single(), Duration.ofHours(73)),
+        )
     }
 
     @Test
@@ -549,6 +724,8 @@ class StorageHoldsFlowTest {
                     dryRun = dryRun,
                     deleteEnabled = !dryRun,
                     maxCandidateFoldersPerDatabase = cap,
+                    assumeCompleteCatalogs = assumeComplete,
+                    deletePlainOutputFolders = deletePlainOutput,
                 ),
                 realStorageHolds = realHolds,
             )
@@ -562,8 +739,8 @@ class StorageHoldsFlowTest {
         if (farUnreadable) {
             every { flow.catalogDiscoveryService.visibleDatabaseLocations("far") } throws IllegalStateException("catalog unreachable")
         } else {
-            every { flow.catalogDiscoveryService.visibleDatabaseLocations("far") } returns mapOf("remote" to "s3a://far-bucket/lake/remote.db")
-            every { flow.catalogDiscoveryService.discoverTables("far", "remote") } returns emptyList()
+            every { flow.catalogDiscoveryService.visibleDatabaseLocations("far") } returns mapOf("remote" to farLocation)
+            every { flow.catalogDiscoveryService.discoverTables("far", "remote") } returns farTables
         }
         every { flow.catalogDiscoveryService.sharedWarehouseRoots(CATALOG) } returns listOf(WAREHOUSE)
         every { flow.auditTableService.currentExternalJobId() } returns jobId

@@ -5,6 +5,7 @@ import com.iomete.cleanup.untrackedtablefolders.CleanupFlowHarness.Companion.put
 import com.iomete.cleanup.untrackedtablefolders.audit.CleanupAuditRecord
 import com.iomete.cleanup.untrackedtablefolders.catalog.DiscoveredDatabase
 import com.iomete.cleanup.untrackedtablefolders.catalog.DiscoveredTable
+import com.iomete.cleanup.untrackedtablefolders.catalog.NO_DATABASE_FOLDER
 import com.iomete.cleanup.untrackedtablefolders.catalog.RestNamespaceRoot
 import com.iomete.cleanup.untrackedtablefolders.config.ApplicationConfig
 import com.iomete.cleanup.untrackedtablefolders.storage.InMemoryS3FileSystem
@@ -104,26 +105,126 @@ class AutomaticMultiRootFlowTest {
         assertEquals(REST_FOLDER, record.storageScanLocation)
         assertEquals(listOf("$REST_FOLDER/orphan"), record.deletedFolders)
         assertTrue(flow.objectExists("s3a://bucket2/ext/orphan_ext/part-0.parquet"))
-        assertEquals(REST_FOLDER, record.diagnosticDetails["cleanup_roots"])
         assertEquals("used", record.diagnosticDetails["managed_root_status"])
-        assertTrue("$DB_FOLDER=report_only:absent:visible_tables=0" in rootLines(record))
-        // The .db folder that does not exist is never listed as a cleanup root.
-        assertNull(InMemoryS3FileSystem.listStatusCalls[DB_FOLDER])
+        // The .db folder is a cleanup root too. Here it does not exist, so it is listed as absent.
+        assertTrue("$DB_FOLDER=cleanup:absent:visible_tables=0" in rootLines(record), rootLines(record).toString())
     }
 
     @Test
-    fun `tables only in the db folder plus one external table keep the db folder alone`() {
+    fun `tables only in the folder without db plus one external table clean that folder and hold the db folder`() {
+        folders(REST_FOLDER, "t1", "orphan")
+        folders(DB_FOLDER, "orphan_db")
+        val flow = flow(tables = listOf("$REST_FOLDER/t1", "s3a://bucket2/ext/t_ext"))
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("SUCCESS" to "partial_scan_coverage", record.status to record.statusReason)
+        assertEquals(listOf("$REST_FOLDER/orphan"), record.deletedFolders)
+        assertEquals("root_without_visible_table=1", record.diagnosticDetails["held_folder_counts"])
+        assertTrue(flow.objectExists("$DB_FOLDER/orphan_db/part-0.parquet"))
+    }
+
+    @Test
+    fun `tables only in the folder without db plus one external table also clean the db folder when the operator opts in`() {
+        folders(REST_FOLDER, "t1", "orphan")
+        folders(DB_FOLDER, "orphan_db")
+        val flow = flow(tables = listOf("$REST_FOLDER/t1", "s3a://bucket2/ext/t_ext"), cleanRootsWithoutVisibleTables = true)
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("SUCCESS" to "partial_scan_coverage", record.status to record.statusReason)
+        assertEquals(listOf("$DB_FOLDER/orphan_db", "$REST_FOLDER/orphan"), record.deletedFolders.sorted())
+        assertTrue(flow.objectExists("$REST_FOLDER/t1/part-0.parquet"))
+    }
+
+    @Test
+    fun `when the folder without db cannot be listed, the db folder alone with no table blocks`() {
+        folders(REST_FOLDER, "t1", "orphan")
+        folders(DB_FOLDER, "orphan_db")
+        InMemoryS3FileSystem.failListFor = REST_FOLDER
+        val flow = flow(tables = listOf("$REST_FOLDER/t1", "$REST_FOLDER/t2"))
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("BLOCKED" to "cleanup_root_has_no_visible_table", record.status to record.statusReason)
+        assertTrue(record.deletedFolders.isEmpty())
+        assertTrue(flow.objectExists("$DB_FOLDER/orphan_db/part-0.parquet"))
+    }
+
+    @Test
+    fun `a folder without db that does not exist leaves the db folder cleaned`() {
         folders(DB_FOLDER, "t1", "orphan")
         val flow = flow(tables = listOf("$DB_FOLDER/t1", "s3a://bucket2/ext/t_ext"))
 
         flow.run()
 
         val record = flow.auditRecords.single()
+        // The external table is outside both folders, so coverage is partial, as before.
+        assertEquals("SUCCESS" to "partial_scan_coverage", record.status to record.statusReason)
         assertEquals(listOf("$DB_FOLDER/orphan"), record.deletedFolders)
-        assertEquals(DB_FOLDER, record.diagnosticDetails["cleanup_roots"])
-        assertEquals("refused:no_visible_table", record.diagnosticDetails["managed_root_status"])
-        assertTrue("$REST_FOLDER=report_only:absent:visible_tables=0" in rootLines(record))
-        assertTrue("  The database folder without .db is not a cleanup root: no_visible_table." in flow.summaryLines())
+        assertEquals("used", record.diagnosticDetails["managed_root_status"])
+    }
+
+    // Dropped tables and a table the job cannot see look the same there, so the folders wait for the operator.
+    @Test
+    fun `the folders of the folder without db are held when every table stored there was dropped`() {
+        folders(DB_FOLDER, "t1", "orphan")
+        folders(REST_FOLDER, "orphan_rest")
+        val flow = flow(tables = listOf("$DB_FOLDER/t1", "s3a://bucket2/ext/t_ext"))
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("SUCCESS", record.status)
+        assertEquals(listOf("$DB_FOLDER/orphan"), record.deletedFolders)
+        assertEquals("root_without_visible_table=1", record.diagnosticDetails["held_folder_counts"])
+        assertTrue(flow.objectExists("$REST_FOLDER/orphan_rest/part-0.parquet"))
+    }
+
+    @Test
+    fun `the folder without db is cleaned when every table stored there was dropped and the operator opts in`() {
+        folders(DB_FOLDER, "t1", "orphan")
+        folders(REST_FOLDER, "orphan_rest")
+        val flow = flow(tables = listOf("$DB_FOLDER/t1", "s3a://bucket2/ext/t_ext"), cleanRootsWithoutVisibleTables = true)
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("SUCCESS", record.status)
+        assertEquals(listOf("$DB_FOLDER/orphan", "$REST_FOLDER/orphan_rest"), record.deletedFolders)
+        assertEquals("used", record.diagnosticDetails["managed_root_status"])
+        assertTrue(flow.objectExists("$DB_FOLDER/t1/part-0.parquet"))
+    }
+
+    @Test
+    fun `tables only outside both folders never make the folder without db a cleanup root`() {
+        folders(REST_FOLDER, "orphan_rest")
+        val flow = flow(tables = listOf("s3a://bucket2/ext/t_ext"))
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("SKIPPED" to "scan_root_outside_database_boundary", record.status to record.statusReason)
+        assertTrue(record.deletedFolders.isEmpty())
+        assertTrue(flow.objectExists("$REST_FOLDER/orphan_rest/part-0.parquet"))
+    }
+
+    @Test
+    fun `a database with no visible table is skipped even though the catalog derives its folder without db`() {
+        folders(DB_FOLDER, "orphan")
+        folders(REST_FOLDER, "orphan_rest")
+        val flow = flow(tables = emptyList())
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("SKIPPED" to "no_active_tables_in_database", record.status to record.statusReason)
+        assertTrue(record.deletedFolders.isEmpty())
+        assertTrue(flow.objectExists("$DB_FOLDER/orphan/part-0.parquet"))
+        assertTrue(flow.objectExists("$REST_FOLDER/orphan_rest/part-0.parquet"))
     }
 
     @Test
@@ -248,7 +349,7 @@ class AutomaticMultiRootFlowTest {
     }
 
     @Test
-    fun `an unresolved table's guessed folder never makes the folder without db a cleanup root`() {
+    fun `an unresolved table in the folder without db blocks the whole database`() {
         folders(DB_FOLDER, "t_hive", "orphan_hive")
         folders(REST_FOLDER, "broken", "orphan_rest")
         val flow =
@@ -262,10 +363,9 @@ class AutomaticMultiRootFlowTest {
         val record = flow.auditRecords.single()
         assertEquals("BLOCKED", record.status)
         assertTrue(record.deletedFolders.isEmpty())
-        assertEquals(DB_FOLDER, record.diagnosticDetails["cleanup_roots"])
-        assertEquals("refused:no_visible_table", record.diagnosticDetails["managed_root_status"])
-        assertTrue("$REST_FOLDER=report_only:scanned:visible_tables=0" in rootLines(record))
+        assertEquals("$DB_FOLDER\n$REST_FOLDER", record.diagnosticDetails["cleanup_roots"])
         assertTrue(flow.objectExists("$REST_FOLDER/orphan_rest/part-0.parquet"))
+        assertTrue(flow.objectExists("$DB_FOLDER/orphan_hive/part-0.parquet"))
     }
 
     @Test
@@ -419,7 +519,7 @@ class AutomaticMultiRootFlowTest {
     }
 
     @Test
-    fun `a single-parent database keeps one cleanup root and no managed root`() {
+    fun `a database with every table in the db folder holds the folders of its folder without db`() {
         folders(DB_FOLDER, "t1", "t2", "orphan")
         folders(REST_FOLDER, "orphan_rest")
         val flow = flow(tables = listOf("$DB_FOLDER/t1", "$DB_FOLDER/t2"))
@@ -427,11 +527,40 @@ class AutomaticMultiRootFlowTest {
         flow.run()
 
         val record = flow.auditRecords.single()
+        assertEquals("SUCCESS", record.status)
+        assertEquals(listOf("$DB_FOLDER/orphan"), record.deletedFolders)
+        assertEquals("$DB_FOLDER\n$REST_FOLDER", record.diagnosticDetails["cleanup_roots"])
+        assertEquals("root_without_visible_table=1", record.diagnosticDetails["held_folder_counts"])
+        assertTrue(flow.objectExists("$REST_FOLDER/orphan_rest/part-0.parquet"))
+    }
+
+    @Test
+    fun `a database with every table in the db folder also cleans its folder without db when the operator opts in`() {
+        folders(DB_FOLDER, "t1", "t2", "orphan")
+        folders(REST_FOLDER, "orphan_rest")
+        val flow = flow(tables = listOf("$DB_FOLDER/t1", "$DB_FOLDER/t2"), cleanRootsWithoutVisibleTables = true)
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals(listOf("$DB_FOLDER/orphan", "$REST_FOLDER/orphan_rest"), record.deletedFolders)
+        assertEquals("$DB_FOLDER\n$REST_FOLDER", record.diagnosticDetails["cleanup_roots"])
+        assertEquals("used", record.diagnosticDetails["managed_root_status"])
+        assertTrue(flow.objectExists("$DB_FOLDER/t1/part-0.parquet"))
+    }
+
+    @Test
+    fun `a database with no derived REST folder keeps one cleanup root`() {
+        folders(DB_FOLDER, "t1", "orphan")
+        folders(REST_FOLDER, "orphan_rest")
+        val flow = flow(tables = listOf("$DB_FOLDER/t1"), restNamespaceRoot = null)
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
         assertEquals(listOf("$DB_FOLDER/orphan"), record.deletedFolders)
         assertEquals(DB_FOLDER, record.diagnosticDetails["cleanup_roots"])
-        assertEquals("not_applicable", record.diagnosticDetails["managed_root_status"])
         assertTrue(flow.objectExists("$REST_FOLDER/orphan_rest/part-0.parquet"))
-        assertTrue("  Folders are deleted only under the cleanup root. Other roots are listed for review only." in flow.summaryLines())
     }
 
     @Test
@@ -670,6 +799,28 @@ class AutomaticMultiRootFlowTest {
         assertTrue("final_recheck_before_deletion" in notChecked(record))
     }
 
+    // The run keeps only database lists where every location was read. A namespace with no location of its own used to
+    // count as unread, so every configured database read the whole list again (210 s each on a dev cluster).
+    @Test
+    fun `a catalog with a namespace that has no folder of its own is read once for every configured database`() {
+        folders(DB_FOLDER, "t1", "orphan")
+        folders("$WAREHOUSE/archive.db", "t2", "orphan")
+        val flow = flow(tables = listOf("$DB_FOLDER/t1"), restNamespaceRoot = null, databases = listOf("sales", "archive"), dryRun = true)
+        every { flow.catalogDiscoveryService.discoverDatabase(CATALOG, "archive") } returns
+            DiscoveredDatabase(CATALOG, "archive", "$WAREHOUSE/archive.db", listOf(DiscoveredTable(CATALOG, "archive", "t2", false, location = "$WAREHOUSE/archive.db/t2")))
+        every { flow.catalogDiscoveryService.restNamespaceRoot(CATALOG, "archive") } returns null
+        every { flow.catalogDiscoveryService.sessionCatalogWarehouses() } returns mapOf("remote" to emptyList())
+        every { flow.catalogDiscoveryService.visibleDatabaseLocations("remote") } returns mapOf("default" to NO_DATABASE_FOLDER)
+        every { flow.catalogDiscoveryService.discoverTables("remote", "default") } returns emptyList()
+
+        flow.run()
+
+        assertEquals(listOf("SUCCESS", "SUCCESS"), flow.auditRecords.map { it.status })
+        assertEquals(listOf(listOf("$DB_FOLDER/orphan"), listOf("$WAREHOUSE/archive.db/orphan")), flow.auditRecords.map { it.candidateFolders })
+        verify(exactly = 1) { flow.catalogDiscoveryService.visibleDatabaseLocations("remote") }
+        verify(exactly = 1) { flow.catalogDiscoveryService.discoverTables("remote", "default") }
+    }
+
     // A catalog whose server cannot be reached can take minutes to fail. The read fails under the folder with .db, so
     // the folder without .db is not read and the catalog is tried once.
     @Test
@@ -696,6 +847,59 @@ class AutomaticMultiRootFlowTest {
         val summary = flow.summaryLines()
         assertTrue("  Unreadable   $unreadable" in summary)
         assertTrue("  OWNERSHIP CHECKS names what could not be read. The WARN log has the details." in summary)
+    }
+
+    // Reading the database list of this catalog took 257 s on a dev cluster, and was thrown away when a small catalog
+    // of the session then failed its probe.
+    @Test
+    fun `a catalog of the session that can't show its tables are complete blocks deletion before this catalog's databases are read`() {
+        folders(DB_FOLDER, "t_hive", "orphan_hive")
+        folders(REST_FOLDER, "t_rest", "orphan_rest")
+        val flow = flow(tables = listOf("$DB_FOLDER/t_hive", "$REST_FOLDER/t_rest"))
+        every { flow.catalogDiscoveryService.sessionCatalogWarehouses() } returns mapOf("remote" to listOf("remote"))
+        every { flow.catalogDiscoveryService.visibleDatabaseLocations("remote") } returns mapOf("default" to NO_DATABASE_FOLDER)
+        every { flow.catalogDiscoveryService.missingNamespaceGaps("remote") } returns "missing_namespace_listed_views (unverified)"
+        // Every table read of the catalog carries the probe's gaps, as IcebergCatalogReader does.
+        every { flow.catalogDiscoveryService.discoverTables("remote", "default") } throws
+            IllegalStateException("catalog=remote, database=default could not be read: missing_namespace_listed_views (unverified)")
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("BLOCKED", record.status)
+        assertEquals("other_database_storage_unknown", record.statusReason)
+        assertTrue(record.deletedFolders.isEmpty())
+        assertTrue(flow.objectExists("$DB_FOLDER/orphan_hive/part-0.parquet"))
+        assertTrue(flow.objectExists("$REST_FOLDER/orphan_rest/part-0.parquet"))
+        verify(exactly = 0) { flow.catalogDiscoveryService.visibleDatabaseLocations(CATALOG) }
+        verify(exactly = 0) { flow.catalogDiscoveryService.discoverTables(any(), any()) }
+        val unreadable =
+            "catalog=remote: a namespace that does not exist was not reported missing, so its tables can't be shown complete " +
+                "(missing_namespace_listed_views (unverified))"
+        assertEquals(unreadable, record.diagnosticDetails["ownership_unreadable_sample"])
+        assertTrue("default_folders_of_other_databases" in notChecked(record))
+        assertTrue("other_session_catalogs" in notChecked(record))
+        val summary = flow.summaryLines()
+        assertTrue("  Unreadable   $unreadable" in summary)
+        assertTrue("- $DB_FOLDER/orphan_hive" in summary)
+        assertTrue("- $REST_FOLDER/orphan_rest" in summary)
+    }
+
+    @Test
+    fun `a catalog of the session that lists no database is not probed`() {
+        folders(DB_FOLDER, "t_hive", "orphan_hive")
+        folders(REST_FOLDER, "t_rest", "orphan_rest")
+        val flow = flow(tables = listOf("$DB_FOLDER/t_hive", "$REST_FOLDER/t_rest"))
+        every { flow.catalogDiscoveryService.sessionCatalogWarehouses() } returns mapOf("remote" to listOf("remote"))
+        every { flow.catalogDiscoveryService.visibleDatabaseLocations("remote") } returns emptyMap()
+        every { flow.catalogDiscoveryService.missingNamespaceGaps("remote") } returns "missing_namespace_listed_views (unverified)"
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("SUCCESS", record.status)
+        assertEquals(listOf("$DB_FOLDER/orphan_hive", "$REST_FOLDER/orphan_rest"), record.deletedFolders)
+        verify(exactly = 0) { flow.catalogDiscoveryService.missingNamespaceGaps(any()) }
     }
 
     @Test
@@ -1040,16 +1244,19 @@ class AutomaticMultiRootFlowTest {
         dryRun: Boolean = false,
         maxCandidateFolders: Int = 100,
         excludeDatabaseFolders: List<String> = emptyList(),
+        databases: List<String> = listOf("sales"),
+        cleanRootsWithoutVisibleTables: Boolean = false,
     ): CleanupFlowHarness {
         val flow =
             CleanupFlowHarness(
                 ApplicationConfig(
                     catalog = CATALOG,
-                    databases = listOf("sales"),
+                    databases = databases,
                     excludeDatabaseFolders = excludeDatabaseFolders,
                     dryRun = dryRun,
                     deleteEnabled = !dryRun,
                     maxCandidateFoldersPerDatabase = maxCandidateFolders,
+                    cleanRootsWithoutVisibleTables = cleanRootsWithoutVisibleTables,
                 ),
             )
         every { flow.catalogDiscoveryService.discoverDatabase(CATALOG, "sales") } returns database(tables, unresolved)

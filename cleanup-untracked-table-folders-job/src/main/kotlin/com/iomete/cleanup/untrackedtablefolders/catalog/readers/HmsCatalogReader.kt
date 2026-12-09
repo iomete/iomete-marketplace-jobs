@@ -1,5 +1,6 @@
 package com.iomete.cleanup.untrackedtablefolders.catalog.readers
 
+import com.iomete.cleanup.untrackedtablefolders.catalog.ReadTimings
 import com.iomete.cleanup.untrackedtablefolders.storage.StoragePathUtils
 import org.apache.iceberg.TableMetadataParser
 import org.apache.iceberg.io.FileIO
@@ -25,7 +26,7 @@ class HmsCatalogReader(
 ) {
     fun read(): CatalogReadResult {
         val databases = try {
-            externalCatalog.listDatabases().asList()
+            ReadTimings.time("hms.listDatabases") { externalCatalog.listDatabases().asList() }
         } catch (e: Exception) {
             return CatalogReadResult.failed(catalogName, gapFor(emptyList(), "list_databases_failed", e))
         }
@@ -37,7 +38,7 @@ class HmsCatalogReader(
     /** The databases and their locations, without tables. */
     fun readDatabases(): CatalogReadResult {
         val databases = try {
-            externalCatalog.listDatabases().asList()
+            ReadTimings.time("hms.listDatabases") { externalCatalog.listDatabases().asList() }
         } catch (e: Exception) {
             return CatalogReadResult.failed(catalogName, gapFor(emptyList(), "list_databases_failed", e))
         }
@@ -53,7 +54,7 @@ class HmsCatalogReader(
     fun readDatabase(database: String): CatalogReadResult? {
         val result = ReadAccumulator(catalogName)
         val loaded = try {
-            externalCatalog.getDatabase(database)
+            ReadTimings.time("hms.getDatabase") { externalCatalog.getDatabase(database) }
         } catch (_: NoSuchDatabaseException) {
             return null
         } catch (e: Exception) {
@@ -69,8 +70,8 @@ class HmsCatalogReader(
         val result = ReadAccumulator(catalogName)
         val name = listOf(database, table)
         val loaded = try {
-            if (!externalCatalog.databaseExists(database) || !externalCatalog.tableExists(database, table)) return null
-            externalCatalog.getTable(database, table)
+            if (!ReadTimings.time("hms.exists") { externalCatalog.databaseExists(database) && externalCatalog.tableExists(database, table) }) return null
+            ReadTimings.time("hms.getTable") { externalCatalog.getTable(database, table) }
         } catch (e: Exception) {
             result.gap(name, "load_table_failed", e)
             return result.result()
@@ -85,7 +86,7 @@ class HmsCatalogReader(
 
     private fun loadDatabase(database: String): Result<CatalogDatabase> =
         try {
-            Result.success(externalCatalog.getDatabase(database))
+            Result.success(ReadTimings.time("hms.getDatabase") { externalCatalog.getDatabase(database) })
         } catch (e: Exception) {
             Result.failure(e)
         }
@@ -101,7 +102,7 @@ class HmsCatalogReader(
     private fun readDatabase(database: String, loaded: Result<CatalogDatabase>, result: ReadAccumulator) {
         readDatabaseLocation(database, loaded, result)
         val tables = try {
-            externalCatalog.listTables(database).asList()
+            ReadTimings.time("hms.listTables") { externalCatalog.listTables(database).asList() }
         } catch (e: Exception) {
             result.gap(listOf(database), "list_tables_failed", e)
             return
@@ -113,14 +114,14 @@ class HmsCatalogReader(
     // find, so every name it didn't return is loaded on its own.
     private fun readBatch(database: String, names: List<String>, result: ReadAccumulator) {
         val loaded = try {
-            externalCatalog.getTablesByName(database, JavaConverters.asScalaBuffer(names)).asList()
+            ReadTimings.time("hms.getTablesByName") { externalCatalog.getTablesByName(database, JavaConverters.asScalaBuffer(names)).asList() }
         } catch (_: Exception) {
             emptyList()
         }
         val byName = loaded.associateBy { it.identifier().table() }
         names.forEach { tableName ->
             val table = byName[tableName] ?: try {
-                externalCatalog.getTable(database, tableName)
+                ReadTimings.time("hms.getTable") { externalCatalog.getTable(database, tableName) }
             } catch (e: Exception) {
                 result.gap(listOf(database, tableName), "load_table_failed", e)
                 null
@@ -160,7 +161,7 @@ class HmsCatalogReader(
             return
         }
         try {
-            result.icebergTable(name, TableMetadataParser.read(icebergIo, metadataLocation))
+            result.icebergTable(name, ReadTimings.time("s3.registeredIcebergMetadata") { TableMetadataParser.read(icebergIo, metadataLocation) })
         } catch (e: Exception) {
             result.gap(name, "iceberg_metadata_not_readable", e)
         }
@@ -169,12 +170,12 @@ class HmsCatalogReader(
     private fun readPartitions(name: List<String>, tableLocation: String?, result: ReadAccumulator) {
         val (database, table) = name
         try {
-            val count = externalCatalog.listPartitionNames(database, table, Option.empty()).size()
+            val count = ReadTimings.time("hms.listPartitionNames") { externalCatalog.listPartitionNames(database, table, Option.empty()).size() }
             if (count > limits.maxPartitionsPerTable) {
                 result.gaps += ReadGap(name, ReadGapKind.LIMIT_EXCEEDED, "too_many_partitions")
                 return
             }
-            externalCatalog.listPartitions(database, table, Option.empty()).asList().forEach { partition ->
+            ReadTimings.time("hms.listPartitions") { externalCatalog.listPartitions(database, table, Option.empty()).asList() }.forEach { partition ->
                 val location = partition.storage().locationUri().orNull()?.toString()
                 when {
                     location.isNullOrBlank() -> result.gaps += ReadGap(name, ReadGapKind.UNVERIFIED, "partition_location_missing")

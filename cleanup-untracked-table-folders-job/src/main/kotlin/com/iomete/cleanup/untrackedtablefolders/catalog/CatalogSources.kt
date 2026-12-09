@@ -3,6 +3,7 @@ package com.iomete.cleanup.untrackedtablefolders.catalog
 import com.iomete.cleanup.untrackedtablefolders.catalog.readers.CatalogReadResult
 import com.iomete.cleanup.untrackedtablefolders.catalog.readers.HmsCatalogReader
 import com.iomete.cleanup.untrackedtablefolders.catalog.readers.IcebergCatalogReader
+import com.iomete.cleanup.untrackedtablefolders.catalog.readers.ReadGap
 
 /** One store behind a Spark catalog. spark_catalog has two: the Hive metastore and, when it is REST, the REST catalog. */
 interface CatalogSource {
@@ -18,8 +19,14 @@ interface CatalogSource {
     /** One namespace with its tables and views, or null when this store does not have it. */
     fun readDatabase(levels: List<String>): CatalogReadResult?
 
+    /** As [readDatabase], but the namespace's own location may be left out. */
+    fun readDatabaseTables(levels: List<String>): CatalogReadResult? = readDatabase(levels)
+
     /** One table or view, or null when this store does not have it. [name] is the namespace levels and the object name. */
     fun readObject(name: List<String>): CatalogReadResult?
+
+    /** Gaps that every table read of this store carries, found without reading a namespace. */
+    fun missingNamespaceGaps(): List<ReadGap> = emptyList()
 }
 
 internal class HmsSource(
@@ -49,7 +56,11 @@ internal class IcebergSource(
 
     override fun readDatabase(levels: List<String>) = reader.readNamespace(levels)
 
+    override fun readDatabaseTables(levels: List<String>) = reader.readNamespaceTables(levels)
+
     override fun readObject(name: List<String>) = reader.readObject(name)
+
+    override fun missingNamespaceGaps() = reader.missingNamespaceGaps()
 }
 
 /** A catalog the readers can't read. Its storage is unknown, so it never counts as read. */

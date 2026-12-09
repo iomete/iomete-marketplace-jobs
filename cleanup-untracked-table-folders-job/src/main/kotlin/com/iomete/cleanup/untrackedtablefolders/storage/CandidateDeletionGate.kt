@@ -206,7 +206,8 @@ class CandidateDeletionGate {
             if (readNanos > usableReadNanos) {
                 return tooSlow(null)
             }
-            snapshotStartedAt = startedAt
+            // Reused reads of other storage make the snapshot as old as the oldest of them.
+            snapshotStartedAt = minOf(startedAt, otherStorage.reusedReadStartedAt ?: startedAt)
             return null
         }
 

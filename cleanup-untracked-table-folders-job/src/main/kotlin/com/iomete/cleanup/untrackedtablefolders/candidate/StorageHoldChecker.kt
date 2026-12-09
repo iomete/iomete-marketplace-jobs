@@ -2,7 +2,9 @@ package com.iomete.cleanup.untrackedtablefolders.candidate
 
 import com.iomete.cleanup.untrackedtablefolders.audit.AuditHistory
 import com.iomete.cleanup.untrackedtablefolders.audit.AuditHistoryUnavailableException
+import com.iomete.cleanup.untrackedtablefolders.audit.CONFIRMATION_WINDOW
 import com.iomete.cleanup.untrackedtablefolders.audit.CleanupAuditTableService
+import com.iomete.cleanup.untrackedtablefolders.catalog.ReadTimings
 import com.iomete.cleanup.untrackedtablefolders.catalog.readers.FolderMetadataFile
 import com.iomete.cleanup.untrackedtablefolders.catalog.readers.IcebergUuidVeto
 import com.iomete.cleanup.untrackedtablefolders.catalog.readers.LiveIcebergObject
@@ -25,7 +27,7 @@ import java.time.Instant
 import org.apache.iceberg.Table
 import org.apache.iceberg.hadoop.HadoopFileIO
 
-/** Why a folder that passed every ownership and age check is still kept. The code names the reason in audit rows. */
+/** Why a folder that is not at any visible table's location, and passed the age check, is still kept. The code names the reason in audit rows. */
 enum class StorageHoldReason(val code: String) {
     INSPECTION_INCOMPLETE("inspection_incomplete"),
     METADATA_VIEW(MetadataVerdict.VIEW.code),
@@ -35,6 +37,7 @@ enum class StorageHoldReason(val code: String) {
     DATA_ONLY_UNKNOWN_PROVENANCE("data_only_unknown_provenance"),
     DATA_ONLY_NOT_PLAIN_OUTPUT("data_only_not_plain_output"),
     LIVE_TABLES_INCOMPLETE("live_tables_incomplete"),
+    ROOT_WITHOUT_VISIBLE_TABLE("root_without_visible_table"),
     LIVE_TABLE_UUID("live_table_uuid"),
     LIVE_FILE_REFERENCED("live_file_referenced"),
     NAME_MAPPED_FILE_REFERENCED("name_mapped_file_referenced"),
@@ -75,12 +78,28 @@ data class LiveIcebergTables(
     val unverifiedCatalogs: List<String> = emptyList(),
 )
 
-/** The folders held by the storage checks, by reason, and the history the run read for confirmation. */
+/**
+ * The folders held by the storage checks, by reason, and the history the run read for confirmation. For the report,
+ * [confirmationStarts] has, for each folder awaiting confirmation, the end of the oldest SUCCESS row that saw it
+ * unchanged, or null when none did yet.
+ */
 data class StorageHolds(
     val pathsByReason: Map<StorageHoldReason, List<String>>,
     val history: AuditHistory,
+    val confirmationStarts: Map<String, Instant?> = emptyMap(),
 ) {
+    /** When the first folder awaiting confirmation can be deleted, if every run until then sees it unchanged. */
+    val earliestConfirmation: Instant? = confirmationStarts.values.filterNotNull().minOrNull()?.plus(CONFIRMATION_WINDOW)
+
+    /** Folders awaiting confirmation that no SUCCESS row saw unchanged yet. Their window starts with the next one. */
+    val confirmationNotStarted: Int = confirmationStarts.values.count { it == null }
+
     val heldPaths: Set<String> = pathsByReason.values.flatten().toSet()
+
+    fun plus(
+        reason: StorageHoldReason,
+        paths: List<String>,
+    ): StorageHolds = if (paths.isEmpty()) this else copy(pathsByReason = (pathsByReason + (reason to paths.sorted())).toSortedMap())
 
     companion object {
         val NONE = StorageHolds(emptyMap(), AuditHistory.NotRead)
@@ -116,6 +135,7 @@ class StorageHoldChecker {
         history: AuditHistory,
         listingTime: Instant,
         live: LiveIcebergTables,
+        deletePlainOutput: Boolean = false,
     ): StorageHolds {
         val held = linkedMapOf<StorageHoldReason, MutableList<String>>()
         val remaining = mutableListOf<String>()
@@ -135,7 +155,9 @@ class StorageHoldChecker {
                 is FolderLayout.DataOnly ->
                     when (layout.shape) {
                         DataOnlyShape.COMMITTER_SCRATCH -> remaining += path
-                        DataOnlyShape.PLAIN_OUTPUT -> hold(StorageHoldReason.DATA_ONLY_UNKNOWN_PROVENANCE, path)
+                        // Opted in: the manifest, visibility and confirmation checks below still apply.
+                        DataOnlyShape.PLAIN_OUTPUT ->
+                            if (deletePlainOutput) remaining += path else hold(StorageHoldReason.DATA_ONLY_UNKNOWN_PROVENANCE, path)
                         DataOnlyShape.OTHER -> hold(StorageHoldReason.DATA_ONLY_NOT_PLAIN_OUTPUT, path)
                     }
             }
@@ -165,8 +187,14 @@ class StorageHoldChecker {
         unused.forEach { path ->
             confirmationHold(path, statistics, history, listingTime)?.let { hold(it, path) }
         }
+        val confirmationStarts =
+            (history as? AuditHistory.Read)?.let { read ->
+                held[StorageHoldReason.AWAITING_CONFIRMATION].orEmpty().associateWith { path ->
+                    statistics.fingerprintsByFolder[path]?.let { read.confirmationStart(path, it.value) }
+                }
+            }.orEmpty()
 
-        return StorageHolds(held.toSortedMap().mapValues { (_, paths) -> paths.sorted() }, history)
+        return StorageHolds(held.toSortedMap().mapValues { (_, paths) -> paths.sorted() }, history, confirmationStarts)
     }
 
     // The UUID veto, then a manifest read of every name-mapped table, which can point at files in any folder.
@@ -196,7 +224,7 @@ class StorageHoldChecker {
         for (table in nameMapped) {
             val outcome =
                 try {
-                    nameMappedManifestReader.referencedFiles(table.table.name, load(table), unclaimed)
+                    ReadTimings.time("holds.nameMappedManifests") { nameMappedManifestReader.referencedFiles(table.table.name, load(table), unclaimed) }
                 } catch (th: Exception) {
                     logger.warn("Could not read the manifests of a name-mapped table of catalog=${table.catalog}", th)
                     null
