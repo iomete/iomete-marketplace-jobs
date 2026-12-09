@@ -224,7 +224,7 @@ class FencedDeletionFlowTest {
 
         val record = flow.auditRecords.single()
         assertStopped(record, "recheck_too_slow", deleted = listOf(ORPHAN_A), notAttempted = listOf(ORPHAN_B))
-        assertTrue(record.errorMessage.orEmpty().contains("more than the 150 s a read may use of the 300 s limit"), record.errorMessage)
+        assertTrue(record.errorMessage.orEmpty().contains("more than the 900 s a read may use of the 1800 s limit"), record.errorMessage)
     }
 
     @Test
@@ -904,7 +904,7 @@ class FencedDeletionFlowTest {
         assertNull(details["deletion_stop_cause"])
         assertTrue(
             record.errorMessage.orEmpty().contains(
-                "1 unlisted object(s) found; removing its empty directories did not finish (the ownership snapshot became older than 300 s during deletion)",
+                "1 unlisted object(s) found; removing its empty directories did not finish (the ownership snapshot became older than ${OWNERSHIP_SNAPSHOT_MAX_AGE.seconds} s during deletion)",
             ),
             record.errorMessage,
         )
@@ -1026,7 +1026,7 @@ class FencedDeletionFlowTest {
         assertEquals(deleted, record.deletedFolders)
         assertEquals(deleted.size.toLong(), record.deletedFolderCount)
         assertEquals(cause, record.diagnosticDetails["deletion_stop_cause"])
-        assertEquals("300", record.diagnosticDetails["ownership_snapshot_max_age_seconds"])
+        assertEquals(OWNERSHIP_SNAPSHOT_MAX_AGE.seconds.toString(), record.diagnosticDetails["ownership_snapshot_max_age_seconds"])
         assertEquals(notAttempted.size.toString(), record.diagnosticDetails["folder_not_attempted_count"])
         assertEquals(notAttempted.joinToString("\n"), record.diagnosticDetails["folder_not_attempted_paths_sample"])
         assertFalse(record.diagnosticDetails.containsKey("deletion_failed_folder_path"))

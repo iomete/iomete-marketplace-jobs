@@ -383,7 +383,10 @@ class OwnershipProtectionFlowTest {
         assertTrue(record.deletedFolders.isEmpty())
         assertTrue(flow.objectExists("$SALES/orphan/part-0.parquet"))
         assertTrue(flow.objectExists("$SALES/t2/part-0.parquet"))
-        assertEquals("unexpected_error", record.statusReason)
+        // No delete was sent, so the row is BLOCKED and keeps the inspection, not FAILED.
+        assertEquals("BLOCKED" to "deletion_stopped_before_first_delete", record.status to record.statusReason)
+        assertEquals("own_tables_unresolved", record.diagnosticDetails["deletion_stop_cause"])
+        assertTrue("$SALES/orphan" in record.candidateFingerprints.orEmpty())
         assertTrue("final_recheck_before_deletion" in checks(record))
     }
 
@@ -667,7 +670,7 @@ class OwnershipProtectionFlowTest {
         assertTrue("visible_tables_of_other_databases" in checks(record))
         assertTrue("final_recheck_before_deletion" in notChecked(record))
         val ownership = lines.joinToString("\n").substringAfter("OWNERSHIP CHECKS").substringBefore("CATALOG")
-        assertTrue(ownership.substringAfter("Not checked").contains("a read of other storage at most 5 minutes old at each delete"))
+        assertTrue(ownership.substringAfter("Not checked").contains("a read of other storage at most 30 minutes old at each delete"))
         assertFalse(ownership.substringBefore("Not checked").contains("final read"))
     }
 
@@ -766,6 +769,26 @@ class OwnershipProtectionFlowTest {
         assertEquals("other_table_unresolved", flow.auditRecords.first().statusReason)
         assertTrue(flow.objectExists("$SALES/orphan/part-0.parquet"))
         assertEquals(listOf("$marketing/orphan"), flow.auditRecords.last().deletedFolders)
+    }
+
+    @Test
+    fun `an unreadable other catalog stops the reads before the tables of this catalog's other databases are read`() {
+        folders(SALES, "t1", "orphan")
+        val flow = flow(tables = listOf(table("$SALES/t1")), databases = mapOf("sales" to SALES, "archive" to "$WAREHOUSE/archive.db"), deleteEnabled = false)
+        every { flow.catalogDiscoveryService.sessionCatalogWarehouses() } returns mapOf("unity" to listOf("s3a://uc-bucket/lake"))
+        every { flow.catalogDiscoveryService.visibleDatabaseLocations("unity") } returns mapOf("default" to "s3a://uc-bucket/lake/default")
+        every { flow.catalogDiscoveryService.discoverTables("unity", "default") } throws
+            IllegalStateException("catalog=unity, database=default could not be read: missing_namespace_listed_views (unverified)")
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("BLOCKED", record.status)
+        assertTrue(flow.objectExists("$SALES/orphan/part-0.parquet"))
+        verify(exactly = 0) { flow.catalogDiscoveryService.discoverTables(CATALOG, "archive") }
+        assertTrue("default_folders_of_visible_other_databases" in checks(record))
+        assertTrue("other_database_tables" in notChecked(record))
+        assertTrue(record.diagnosticDetails.values.any { "catalog=unity, database=default: the tables could not be read" in it }, record.diagnosticDetails.toString())
     }
 
     @Test

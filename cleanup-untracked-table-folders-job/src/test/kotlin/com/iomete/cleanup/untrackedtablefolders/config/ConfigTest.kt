@@ -207,6 +207,7 @@ class ConfigTest {
             setOf(
                 "catalog", "databases", "exclude_paths", "exclude_database_folders", "older_than_hours", "dry_run", "delete_enabled",
                 "max_candidate_folders_per_database", "collect_size_statistics", "report_only_storage_roots",
+                "assume_complete_catalogs", "delete_plain_output_folders", "clean_roots_without_visible_tables",
             ),
             keys,
         )

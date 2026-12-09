@@ -357,10 +357,11 @@ class StorageScanLocationResolverTest {
     }
 
     @Test
-    fun `tables only in the folder without db and outside make that folder the only cleanup root`() {
+    fun `tables only in the folder without db and outside keep the db folder as a second cleanup root`() {
         val roots = cleanupRoots(listOf("$MANAGED_TWIN/t1", "s3a://other/ext/t2"))
 
-        assertEquals(listOf(MANAGED_TWIN), roots.locations)
+        // The root with the visible table comes first.
+        assertEquals(listOf(MANAGED_TWIN, MANAGED_DB), roots.locations)
         assertEquals("used", roots.managedRootStatus)
     }
 
@@ -370,7 +371,8 @@ class StorageScanLocationResolverTest {
         val twin = "s3://bucket/lake/sales"
 
         assertEquals(listOf(database, twin), cleanupRoots(listOf("$database/t1", "$twin/t2"), databaseLocation = database).locations)
-        assertEquals(listOf(twin), cleanupRoots(listOf("$twin/t1", "s3://other/ext/t2"), databaseLocation = database).locations)
+        assertEquals(listOf(twin, database), cleanupRoots(listOf("$twin/t1", "s3://other/ext/t2"), databaseLocation = database).locations)
+        assertEquals(listOf(twin, database), cleanupRoots(listOf("$twin/t1", "$twin/t2"), databaseLocation = database).locations)
     }
 
     @Test
@@ -386,36 +388,57 @@ class StorageScanLocationResolverTest {
 
         assertEquals("refused:rest_root_not_derived", cleanupRoots(mixed, restRoot = null).managedRootStatus)
         assertEquals("refused:rest_root_differs", cleanupRoots(mixed, restRoot = "s3a://bucket/lake/other").managedRootStatus)
-        assertEquals("refused:no_visible_table", cleanupRoots(listOf("$MANAGED_DB/t1", "s3a://other/ext/t2")).managedRootStatus)
         assertEquals("refused:table_at_or_above_root", cleanupRoots(listOf("$MANAGED_DB/t1", MANAGED_TWIN, "$MANAGED_TWIN/t3")).managedRootStatus)
-        listOf(
-            cleanupRoots(mixed, restRoot = null),
-            cleanupRoots(listOf("$MANAGED_DB/t1", "s3a://other/ext/t2")),
-        ).forEach { assertEquals(listOf(MANAGED_DB), it.locations) }
+        assertEquals(listOf(MANAGED_DB), cleanupRoots(mixed, restRoot = null).locations)
+    }
+
+    // Both rules place the database there, so a twin whose tables were all dropped is still this database's folder.
+    @Test
+    fun `the folder without db is used when no visible table is stored there`() {
+        val roots = cleanupRoots(listOf("$MANAGED_DB/t1", "s3a://other/ext/t2"))
+
+        assertEquals("used", roots.managedRootStatus)
+        assertEquals(listOf(MANAGED_DB, MANAGED_TWIN), roots.locations)
     }
 
     @Test
-    fun `the managed root is not evaluated when every table is under the resolved root`() {
-        var asked = false
+    fun `the folder without db is also used when every table is under the resolved root`() {
         val tables = listOf("$MANAGED_DB/t1", "$MANAGED_DB/archive/t2")
         val roots =
             resolver.cleanupRoots(
                 resolvedScanLocation = resolve(MANAGED_DB, tables),
                 databaseLocation = MANAGED_DB,
                 activeTableLocations = tables,
-                derivedRestNamespaceRoot = { asked = true; MANAGED_TWIN },
+                derivedRestNamespaceRoot = { MANAGED_TWIN },
             )
 
-        assertEquals(listOf(MANAGED_DB), roots.locations)
-        assertEquals("not_applicable", roots.managedRootStatus)
-        assertEquals(false, asked)
+        assertEquals(listOf(MANAGED_DB, MANAGED_TWIN), roots.locations)
+        assertEquals("used", roots.managedRootStatus)
+    }
+
+    // The mirror of the case above: every table in the folder without db, which the catalog derives.
+    @Test
+    fun `every table in the folder without db makes the db folder the second cleanup root`() {
+        val roots = cleanupRoots(listOf("$MANAGED_TWIN/t1", "$MANAGED_TWIN/t2"))
+
+        assertEquals(listOf(MANAGED_TWIN, MANAGED_DB), roots.locations)
+        assertEquals("used", roots.managedRootStatus)
     }
 
     @Test
-    fun `a single parent outside the db folder is unchanged`() {
-        val roots = cleanupRoots(listOf("$MANAGED_TWIN/t1", "$MANAGED_TWIN/t2"))
+    fun `the db folder is refused as a second root when it cannot be proven`() {
+        val twinOnly = listOf("$MANAGED_TWIN/t1", "$MANAGED_TWIN/t2")
 
-        assertEquals(listOf(MANAGED_TWIN), roots.locations)
+        assertEquals(listOf(MANAGED_TWIN), cleanupRoots(twinOnly, restRoot = null).locations)
+        assertEquals("refused:rest_root_not_derived", cleanupRoots(twinOnly, restRoot = null).managedRootStatus)
+        assertEquals("refused:rest_root_differs", cleanupRoots(twinOnly, restRoot = "s3a://bucket/lake/other").managedRootStatus)
+    }
+
+    @Test
+    fun `a single parent that is neither database folder is unchanged`() {
+        val roots = cleanupRoots(listOf("s3a://bucket/lake/sales.db/archive/t1", "s3a://bucket/lake/sales.db/archive/t2"))
+
+        assertEquals(listOf("s3a://bucket/lake/sales.db/archive"), roots.locations)
         assertEquals("not_applicable", roots.managedRootStatus)
     }
 

@@ -1,7 +1,9 @@
 package com.iomete.cleanup.untrackedtablefolders.catalog.readers
 
+import com.iomete.cleanup.untrackedtablefolders.catalog.CatalogCallLimit
 import com.iomete.cleanup.untrackedtablefolders.catalog.CatalogReadPool
 import com.iomete.cleanup.untrackedtablefolders.catalog.ReadProgress
+import com.iomete.cleanup.untrackedtablefolders.catalog.ReadTimings
 import java.util.UUID
 import org.apache.iceberg.CachingCatalog
 import org.apache.iceberg.HasTableOperations
@@ -25,7 +27,8 @@ import org.apache.spark.sql.connector.catalog.CatalogPlugin
  * be read is a gap.
  *
  * With [pool], a REST catalog's child listings and namespace locations are read in parallel. Each read fills its own
- * accumulator, and they are merged in listing order, so the result is the same as a sequential read.
+ * accumulator, and they are merged in listing order, so the result is the same as a sequential read. Every catalog
+ * call takes a place in [callLimit], shared by all readers, so nested pools can't add up to more calls at once.
  */
 class IcebergCatalogReader(
     private val catalogName: String,
@@ -34,6 +37,7 @@ class IcebergCatalogReader(
     private val limits: ReaderLimits = ReaderLimits(),
     private val probeNamespace: Namespace = Namespace.of("cleanup_probe_" + UUID.randomUUID().toString().replace("-", "")),
     pool: CatalogReadPool? = null,
+    private val callLimit: CatalogCallLimit = CatalogCallLimit.shared,
 ) {
     /** Other catalog clients may not be safe to share between threads. RESTCatalog uses a pooled HTTP client. */
     val concurrentReadSafe: Boolean = catalog is RESTCatalog
@@ -41,6 +45,9 @@ class IcebergCatalogReader(
     private val pool: CatalogReadPool? = pool?.takeIf { concurrentReadSafe }
 
     private fun <T, R> each(items: List<T>, work: (T) -> R): List<R> = pool?.map(items, work) ?: items.map(work)
+
+    // The wait for a place is not part of the call's time.
+    private fun <T> call(kind: String, block: () -> T): T = callLimit.call { ReadTimings.time("iceberg.$catalogName.$kind", block) }
 
     fun read(): CatalogReadResult {
         val namespaces = catalog as? SupportsNamespaces
@@ -83,13 +90,38 @@ class IcebergCatalogReader(
         val result = ReadAccumulator(catalogName)
         val namespace = Namespace.of(*name.toTypedArray())
         try {
-            if (!namespaces.namespaceExists(namespace)) return null
+            if (!call("namespaceExists") { namespaces.namespaceExists(namespace) }) return null
         } catch (e: Exception) {
             result.gap(name, "load_namespace_failed", e)
             return result.result()
         }
         probeMissingNamespace(result)
         readNamespace(namespaces, namespace, result)
+        return result.result()
+    }
+
+    /**
+     * As [readNamespace], without the namespace's own location, for a namespace the run already listed with it. A
+     * namespace that is gone answers the table listing with not-found, which the probe checks the server does.
+     */
+    fun readNamespaceTables(name: List<String>): CatalogReadResult? {
+        if (catalog !is SupportsNamespaces) {
+            return CatalogReadResult.failed(catalogName, ReadGap(emptyList(), ReadGapKind.UNSUPPORTED, "catalog_lists_no_namespaces"))
+        }
+        val result = ReadAccumulator(catalogName)
+        val namespace = Namespace.of(*name.toTypedArray())
+        probeMissingNamespace(result)
+        val tables =
+            try {
+                call("listTables") { catalog.listTables(namespace) }
+            } catch (_: NoSuchNamespaceException) {
+                return null
+            } catch (e: Exception) {
+                result.gap(name, "list_tables_failed", e)
+                return result.result()
+            }
+        result.namespaces += name
+        readObjects(namespace, tables, result)
         return result.result()
     }
 
@@ -100,10 +132,10 @@ class IcebergCatalogReader(
         val views = catalog as? ViewCatalog
         try {
             val namespace = identifier.namespace()
-            if ((catalog as? SupportsNamespaces)?.namespaceExists(namespace) == false) return null
+            if ((catalog as? SupportsNamespaces)?.let { call("namespaceExists") { it.namespaceExists(namespace) } } == false) return null
             when {
-                catalog.tableExists(identifier) -> readTable(identifier, result)
-                views != null && views.viewExists(identifier) -> readView(views, identifier, result)
+                call("tableExists") { catalog.tableExists(identifier) } -> readTable(identifier, result)
+                views != null && call("viewExists") { views.viewExists(identifier) } -> readView(views, identifier, result)
                 else -> return null
             }
         } catch (e: Exception) {
@@ -116,14 +148,14 @@ class IcebergCatalogReader(
     fun loadTable(name: List<String>): Table {
         val identifier = TableIdentifier.of(*name.toTypedArray())
         catalog.invalidateTable(identifier)
-        return catalog.loadTable(identifier)
+        return call("loadTable") { catalog.loadTable(identifier) }
     }
 
     // Children are listed with parent=, so nested and dotted namespaces are read too. One depth at a time, in listing
     // order: the checks run in the order a queue would give, and only the child listings run in parallel.
     private fun listAllNamespaces(catalog: SupportsNamespaces, result: ReadAccumulator): List<Namespace> {
         val found = linkedSetOf<Namespace>()
-        var level = catalog.listNamespaces(Namespace.empty()).map { it to 1 }
+        var level = call("listNamespaces") { catalog.listNamespaces(Namespace.empty()) }.map { it to 1 }
         while (level.isNotEmpty()) {
             val toList = mutableListOf<Pair<Namespace, Int>>()
             for ((namespace, depth) in level) {
@@ -146,7 +178,7 @@ class IcebergCatalogReader(
             val children =
                 each(toList) { (namespace, _) ->
                     try {
-                        Result.success(catalog.listNamespaces(namespace))
+                        Result.success(call("listNamespaces") { catalog.listNamespaces(namespace) })
                     } catch (e: Exception) {
                         Result.failure(e)
                     }
@@ -181,10 +213,13 @@ class IcebergCatalogReader(
     // The server's answer does not change within a run, so a reader probes once and every later read gets the gaps.
     private val probeGaps: List<ReadGap> by lazy {
         val probeResult = ReadAccumulator(catalogName)
-        probe(probeResult, "tables") { catalog.listTables(probeNamespace) }
-        (catalog as? ViewCatalog)?.let { views -> probe(probeResult, "views") { views.listViews(probeNamespace) } }
+        probe(probeResult, "tables") { call("listTables") { catalog.listTables(probeNamespace) } }
+        (catalog as? ViewCatalog)?.let { views -> probe(probeResult, "views") { call("listViews") { views.listViews(probeNamespace) } } }
         probeResult.gaps.toList()
     }
+
+    /** The gaps of the probe that every table read of this catalog carries. */
+    fun missingNamespaceGaps(): List<ReadGap> = probeGaps
 
     private fun probeMissingNamespace(result: ReadAccumulator) {
         result.gaps += probeGaps
@@ -205,7 +240,7 @@ class IcebergCatalogReader(
         val name = namespace.levels().toList()
         result.namespaces += name
         try {
-            result.location(name, LocationRole.NAMESPACE, catalog.loadNamespaceMetadata(namespace)["location"])
+            result.location(name, LocationRole.NAMESPACE, call("loadNamespaceMetadata") { catalog.loadNamespaceMetadata(namespace) }["location"])
         } catch (e: Exception) {
             result.gap(name, "load_namespace_failed", e)
         }
@@ -214,16 +249,24 @@ class IcebergCatalogReader(
     private fun readNamespace(catalog: SupportsNamespaces, namespace: Namespace, result: ReadAccumulator) {
         val name = namespace.levels().toList()
         readNamespaceLocation(catalog, namespace, result)
+        val tables =
+            try {
+                call("listTables") { this.catalog.listTables(namespace) }
+            } catch (e: Exception) {
+                result.gap(name, "list_tables_failed", e)
+                null
+            }
+        readObjects(namespace, tables, result)
+    }
+
+    // The listed tables, when the listing worked, and the views.
+    private fun readObjects(namespace: Namespace, tables: List<TableIdentifier>?, result: ReadAccumulator) {
+        tables?.forEach { readTable(it, result) }
+        val views = catalog as? ViewCatalog ?: return
         try {
-            this.catalog.listTables(namespace).forEach { readTable(it, result) }
+            call("listViews") { views.listViews(namespace) }.forEach { readView(views, it, result) }
         } catch (e: Exception) {
-            result.gap(name, "list_tables_failed", e)
-        }
-        val views = this.catalog as? ViewCatalog ?: return
-        try {
-            views.listViews(namespace).forEach { readView(views, it, result) }
-        } catch (e: Exception) {
-            result.gap(name, "list_views_failed", e)
+            result.gap(namespace.levels().toList(), "list_views_failed", e)
         }
     }
 
@@ -245,7 +288,7 @@ class IcebergCatalogReader(
     private fun readView(views: ViewCatalog, identifier: TableIdentifier, result: ReadAccumulator) {
         val name = identifier.namespace().levels().toList() + identifier.name()
         try {
-            val view = views.loadView(identifier)
+            val view = call("loadView") { views.loadView(identifier) }
             result.location(name, LocationRole.VIEW, view.location())
             result.liveIceberg += LiveIcebergObject(
                 name = name,

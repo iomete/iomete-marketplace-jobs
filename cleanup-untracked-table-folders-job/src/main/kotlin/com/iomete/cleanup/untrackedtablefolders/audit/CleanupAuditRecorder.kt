@@ -769,6 +769,7 @@ class CleanupAuditRecorder {
                     (
                         auditDiagnosticDetailsBuilder.ownershipCheckDetails(ownershipChecks) +
                             auditDiagnosticDetailsBuilder.ageDetails(config.olderThanHours) +
+                            auditDiagnosticDetailsBuilder.operatorStatementDetails(config.assumeCompleteCatalogs, config.deletePlainOutputFolders, config.cleanRootsWithoutVisibleTables) +
                             diagnosticDetails
                     )
                         .mapValues { (_, value) -> value.split('\n').joinToString("\n") { SafeText.safetyNet(it) } },

@@ -95,16 +95,16 @@ class JdbcTableLocationFlowTest {
     }
 
     @Test
-    fun `a folder at a JDBC table's location in a report-only root is not reported`() {
+    fun `a folder at a JDBC table's location in the db folder next to the REST root is never a candidate`() {
         folders(REST_ROOT, "orders", "orphan")
         folders(DATABASE_LOCATION, "crm_accounts", "old_orphan")
-        val flow = flow(table("$REST_ROOT/orders", "iceberg"), table("$DATABASE_LOCATION/crm_accounts", JDBC))
+        val flow = flow(table("$REST_ROOT/orders", "iceberg"), table("$DATABASE_LOCATION/crm_accounts", JDBC), cleanRootsWithoutVisibleTables = true)
 
         flow.run()
 
         val record = flow.auditRecords.single()
         assertEquals(REST_ROOT, record.storageScanLocation)
-        assertEquals(listOf("$DATABASE_LOCATION/old_orphan"), record.diagnosticDetails["report_only_folders_sample"]?.lines())
+        assertEquals(listOf("$DATABASE_LOCATION/old_orphan", "$REST_ROOT/orphan"), record.deletedFolders.sorted())
         assertTrue(flow.objectExists("$DATABASE_LOCATION/crm_accounts/part-0.parquet"))
     }
 
@@ -166,7 +166,7 @@ class JdbcTableLocationFlowTest {
     }
 
     @Test
-    fun `a JDBC table in the db folder does not make it a cleanup root next to the derived REST root`() {
+    fun `a JDBC table in the db folder is protected when the db folder is a cleanup root next to the derived REST root`() {
         folders(DATABASE_LOCATION, "crm_accounts", "leftover")
         folders(REST_ROOT, "orders", "sub", "orphan")
         val flow =
@@ -174,6 +174,7 @@ class JdbcTableLocationFlowTest {
                 table("$REST_ROOT/orders", "iceberg"),
                 table("$REST_ROOT/sub/events", "iceberg"),
                 table("$DATABASE_LOCATION/crm_accounts", JDBC),
+                cleanRootsWithoutVisibleTables = true,
             )
 
         flow.run()
@@ -181,10 +182,8 @@ class JdbcTableLocationFlowTest {
         val record = flow.auditRecords.single()
         assertEquals("SUCCESS", record.status)
         assertNull(record.statusReason)
-        assertEquals(REST_ROOT, record.diagnosticDetails["cleanup_roots"])
-        assertEquals(listOf("$REST_ROOT/orphan"), record.deletedFolders)
-        assertEquals(listOf("$DATABASE_LOCATION/leftover"), record.diagnosticDetails["report_only_folders_sample"]?.lines())
-        assertTrue(flow.objectExists("$DATABASE_LOCATION/leftover/part-0.parquet"))
+        assertEquals("$REST_ROOT\n$DATABASE_LOCATION", record.diagnosticDetails["cleanup_roots"])
+        assertEquals(listOf("$DATABASE_LOCATION/leftover", "$REST_ROOT/orphan"), record.deletedFolders.sorted())
         assertTrue(flow.objectExists("$DATABASE_LOCATION/crm_accounts/part-0.parquet"))
     }
 
@@ -307,6 +306,7 @@ class JdbcTableLocationFlowTest {
                 table("$REST_ROOT/sub/events", "iceberg"),
                 table("$DATABASE_LOCATION/crm_accounts", JDBC),
                 table("s3a://bucket/lake/old_sales.db/crm_leads", JDBC),
+                cleanRootsWithoutVisibleTables = true,
             )
 
         flow.run()
@@ -315,13 +315,13 @@ class JdbcTableLocationFlowTest {
         assertEquals(
             listOf(
                 "$REST_ROOT=cleanup:scanned:visible_tables=2",
+                "$DATABASE_LOCATION=cleanup:scanned:visible_tables=0",
                 "$REST_ROOT/sub=report_only:scanned:visible_tables=1",
-                "$DATABASE_LOCATION=report_only:scanned:visible_tables=0",
             ),
             record.diagnosticDetails["scan_roots_sample"]?.lines(),
         )
         assertEquals("complete", record.diagnosticDetails["scan_plan_coverage"])
-        assertEquals(listOf("$DATABASE_LOCATION/leftover"), record.diagnosticDetails["report_only_folders_sample"]?.lines())
+        assertTrue("$DATABASE_LOCATION/leftover" in record.deletedFolders, record.deletedFolders.toString())
         assertTrue(flow.objectExists("$DATABASE_LOCATION/crm_accounts/part-0.parquet"))
     }
 
@@ -366,10 +366,17 @@ class JdbcTableLocationFlowTest {
         vararg tables: DiscoveredTable,
         restNamespaceRoot: RestNamespaceRoot = RestNamespaceRoot(location = REST_ROOT, status = "derived"),
         databaseLocation: String? = DATABASE_LOCATION,
+        cleanRootsWithoutVisibleTables: Boolean = false,
     ): CleanupFlowHarness {
         val flow =
             CleanupFlowHarness(
-                ApplicationConfig(catalog = CATALOG, databases = listOf("sales"), dryRun = false, deleteEnabled = true),
+                ApplicationConfig(
+                    catalog = CATALOG,
+                    databases = listOf("sales"),
+                    dryRun = false,
+                    deleteEnabled = true,
+                    cleanRootsWithoutVisibleTables = cleanRootsWithoutVisibleTables,
+                ),
             )
         every { flow.catalogDiscoveryService.discoverDatabase(CATALOG, "sales") } returns database(*tables, location = databaseLocation)
         every { flow.catalogDiscoveryService.sharedWarehouseRoots(CATALOG) } returns listOf(WAREHOUSE)

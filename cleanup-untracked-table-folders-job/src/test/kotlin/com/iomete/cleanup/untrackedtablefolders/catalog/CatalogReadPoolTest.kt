@@ -79,13 +79,19 @@ class CatalogReadPoolTest {
     @Test
     fun `a failure is rethrown only after the items already running finish, and items not started are skipped`() {
         val slowFinished = java.util.concurrent.atomic.AtomicBoolean()
+        val slowStarted = java.util.concurrent.CountDownLatch(1)
         val started = AtomicInteger()
 
         assertThrows<IllegalStateException> {
             pool(2).map((0..9).toList()) { item ->
                 when (item) {
-                    0 -> throw IllegalStateException("item 0")
+                    // Fails only once item 1 runs, so item 1 is one of the items already running.
+                    0 -> {
+                        slowStarted.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                        throw IllegalStateException("item 0")
+                    }
                     1 -> {
+                        slowStarted.countDown()
                         Thread.sleep(200)
                         slowFinished.set(true)
                     }

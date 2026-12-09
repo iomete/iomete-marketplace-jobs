@@ -10,7 +10,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
-/** Threads for catalog reads that clients can serve at the same time. */
+/**
+ * Threads for catalog reads that clients can serve at the same time, and the most catalog service calls the job makes
+ * at once ([CatalogCallLimit]). 16 was not faster against a REST catalog whose database was the limit: each call took
+ * twice as long, and other clients of that database slowed down.
+ */
 const val CATALOG_READ_PARALLELISM = 8
 
 private val SKIPPED = Any()

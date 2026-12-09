@@ -598,7 +598,7 @@ class CleanupAuditRecorderTest {
 
         assertEquals(
             listOf(
-                "SUCCESS", "BLOCKED", "BLOCKED", "BLOCKED", "BLOCKED", "BLOCKED", "INTENT", "BLOCKED", "SKIPPED", "SKIPPED", "FAILED",
+                "SUCCESS", "BLOCKED", "BLOCKED", "BLOCKED", "BLOCKED", "BLOCKED", "BLOCKED", "INTENT", "BLOCKED", "SKIPPED", "SKIPPED", "FAILED",
                 "FAILED", "SKIPPED", "SKIPPED", "SKIPPED", "SKIPPED",
             ),
             records.map { it.status },
@@ -785,7 +785,7 @@ class CleanupAuditRecorderTest {
         listOf(deletionRows to (72L to "24"), clampedRows to (72L to "0"), longerRows to (100L to "100"), dryRunRows to (0L to "0"))
             .forEach { (rows, expected) ->
                 val (olderThanHours, configured) = expected
-                assertEquals(16, rows.size)
+                assertEquals(17, rows.size)
                 rows.forEach { row ->
                     assertEquals(olderThanHours, row.olderThanHours, row.statusReason)
                     assertEquals(configured, row.diagnosticDetails["configured_older_than_hours"], row.statusReason)

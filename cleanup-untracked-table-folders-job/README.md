@@ -321,8 +321,13 @@ and the used value. So this query gives the configured value for old and new row
 coalesce(diagnostic_details['configured_older_than_hours'], CAST(older_than_hours AS STRING))
 ```
 
-To test deletion mode, create the test folders at least 72 hours before the run. Object storage sets
-the modification time when an object is written, and it cannot be set back.
+Deletion also needs the [confirmation over 72 hours](#confirmation-over-72-hours). The two run at the
+same time, so they do not add up. A folder can be deleted about 72 hours after the first `SUCCESS` run
+that saw it unchanged, if its newest object is also at least 72 hours old by then.
+
+To test deletion mode, create the test folders at least 72 hours before the run, and run the job on them
+in dry-run mode at least 72 hours before the deletion run. Object storage sets the modification time when
+an object is written, and it cannot be set back.
 
 The age check compares object times with the clock of the Spark driver. If that clock runs ahead of the
 storage clock, the minimum is shorter by the same amount.
@@ -472,6 +477,67 @@ database's tables, the report lists their folders as not matched to a visible ta
 - Table parents outside the database's storage are reported as `not_scanned` with
   `outside_database_boundary`. Review them before adding any of them here.
 
+### `assume_complete_catalogs`
+
+Optional, new in 0.1.7. Default `[]`. Names of catalogs in the job's Spark session that you state show
+every table to the job.
+
+```json
+"assume_complete_catalogs": ["sales_rest"]
+```
+
+A catalog that the job cannot prove complete, such as an external REST catalog with its own token, holds
+every folder as `catalog_visibility_unverified`, so nothing is deleted while it is in the session. See
+[Tables of other databases and catalogs](#tables-of-other-databases-and-catalogs). Listing a catalog here
+stops that hold for it. Everything else stays the same: the job still reads the catalog in full, its
+tables and databases still protect their folders, and a read that fails still blocks the database. The
+other catalogs keep the hold.
+
+**List a catalog only when its credential can see every table that could be stored in the cleanup
+buckets.** A table that the catalog hides from the job looks like a dropped one, and its folder can be
+deleted. The job cannot check this statement. Each run logs a warning with the listed catalogs, and each
+audit row names them in `diagnostic_details.assumed_complete_catalogs`.
+
+### `delete_plain_output_folders`
+
+Optional, new in 0.1.7. Default `false`. When `true`, a folder that holds only plain Spark output
+(`part-NNNNN*`, `_SUCCESS`, `*.crc`, partition directories allowed) and no table metadata can be deleted.
+With the default, such a folder is kept as `data_only_unknown_provenance`. See
+[Storage holds](#storage-holds).
+
+```json
+"delete_plain_output_folders": true
+```
+
+A dropped external Hive or Parquet table leaves this kind of folder, so with the default those folders are
+never cleaned. But data written by path, for example with `df.write.save(path)` or `INSERT OVERWRITE
+DIRECTORY`, looks the same, and no catalog records it. **Turn this on only when nothing under the cleanup
+roots is read by path.** Every other check still applies: no visible table, database or exclusion may claim
+the folder, and earlier runs of the same job must have seen it unchanged for 72 hours. Other data-only
+folders, such as Delta or Hudi state, stay kept. Each run logs a warning when this is on, and each audit
+row has `diagnostic_details.delete_plain_output_folders=true`.
+
+### `clean_roots_without_visible_tables`
+
+Optional, new in 0.1.7. Default `false`. A database can have two cleanup roots, `<warehouse>/<database>.db`
+and `<warehouse>/<database>` (see [Second cleanup root](#second-cleanup-root)). When one of them holds no
+visible table of the database, its folders are kept as `root_without_visible_table` by default. When this
+is `true`, they go through the same checks as the folders of the other root and can be deleted.
+
+```json
+"clean_roots_without_visible_tables": true
+```
+
+Such a root belongs to the database only by the folder rules: the database location, and the folder the
+catalog derives for the namespace. No table in it shows that the job can see what is stored there. A table
+stored there that the job cannot see, for example one registered through a catalog outside the job's Spark
+session, looks like a dropped table, and its folder can be deleted. **Turn this on only when no catalog
+outside the job's session stores tables in these folders.** Every other check still applies: the storage
+holds, the 72-hour confirmation and the deletion fence. The confirmation runs while the folders are kept,
+so a folder already seen unchanged for 72 hours can be deleted on the first run after you turn this on.
+Each run logs a warning when this is on, and each audit row has
+`diagnostic_details.clean_roots_without_visible_tables=true`.
+
 ## Safety model
 
 The job has several independent fail-safe layers. These are intentionally redundant because the job can delete whole object-storage folders.
@@ -485,15 +551,15 @@ The job has several independent fail-safe layers. These are intentionally redund
 - The newest object in a candidate folder must be older than `older_than_hours`, and in deletion mode at least 72 hours old. A folder whose age cannot be established is skipped.
 - The folders due for deletion are capped by `max_candidate_folders_per_database`. Held folders do not count. A
   database with more unmatched folders than the larger of 100 and that cap is not inspected at all.
-- Right before deleting each folder, the job checks it against its last ownership read, which is at most 5
+- Right before deleting each folder, the job checks it against its last ownership read, which is at most 30
   minutes old. It also looks up a table with the folder's name, lists the folder again and checks its age. An
   owner registered after the last ownership read can be missed. See [Deletion fence](#deletion-fence) and
   [Races the job cannot close](#races-the-job-cannot-close).
 - A folder is deleted object by object. The job lists it again, deletes exactly the listed objects, and checks each one
   before its delete. It never sends a recursive delete. A folder with more than 10,000 objects is kept.
-- The job waits for each check and each delete only until its last ownership read is 5 minutes old. It
+- The job waits for each check and each delete only until its last ownership read is 30 minutes old. It
   starts no delete in the last 30 seconds of that time. A check that does not finish in time stops deletion
-  for that database. A delete still running at the 5 minutes is not counted as done and may land later, with
+  for that database. A delete still running at the 30 minutes is not counted as done and may land later, with
   no bound on when. See [Time limit](#time-limit).
 - A folder that passes every ownership and age check is still kept unless its contents show it is safe:
   only commit scratch, or table metadata of a table at this folder. Every folder is also kept until earlier
@@ -525,7 +591,7 @@ The main safety principle is **fail closed**: if the job cannot prove that a fol
 | [Storage holds](#storage-holds) | Deleting a view's folder, a folder whose metadata belongs elsewhere, data that a table or job may read by path, or a folder that changed or appeared in the last 72 hours of this job's runs |
 | [Deletion fence](#deletion-fence), per folder | Deleting a folder that a table, another database or an exclusion claimed before the last ownership read, a folder that changed since inspection, or a folder that got a new object before its last listing |
 | Exact-object deletion | Deleting objects written after the last listing, and objects that changed before their last check. Not covered: an object rewritten while its own delete runs, and an object written at a directory's exact name while that directory is deleted (see [Known limitations](#known-limitations)) |
-| 5-minute limit on the ownership read | Starting a delete with an ownership read that is more than 4.5 minutes old, or waiting without end for a read or a delete that does not return |
+| 30-minute limit on the ownership read | Starting a delete with an ownership read that is more than 29.5 minutes old, or waiting without end for a read or a delete that does not return |
 | Object limit per folder | Deletions that run for hours, or a key list too large to hold; a folder above 10,000 objects is kept as `too_many_objects`. The limit is provisional |
 | Audit row per database | Clear outcome tracking when a run scans multiple databases |
 | Empty-database guard | Deleting every folder in a database whose catalog has no active table locations (likely misconfiguration) |
@@ -548,10 +614,10 @@ none of these claims it:
 - `exclude_paths` and `exclude_database_folders`.
 
 In deletion mode, the job reads ownership again right before it deletes the first folder of a
-database, and again once that read is more than 4 minutes old, before a later folder or inside one. Each folder also
+database, and again once that read is more than 29 minutes old, before a later folder or inside one. Each folder also
 gets its own checks right before it is deleted. See [Deletion fence](#deletion-fence). A table created
 in a candidate folder after the last ownership read is not seen, unless it is a table of this database
-with the folder's name. For an object the job counted as deleted, that window ends at most 5 minutes
+with the folder's name. For an object the job counted as deleted, that window ends at most 30 minutes
 after the read started. See [Races the job cannot close](#races-the-job-cannot-close).
 
 A deleted folder therefore means "no table or database visible to this job, in the places checked,
@@ -560,7 +626,7 @@ claims this folder". It does not prove that nothing else uses the folder. The jo
 | Not checked | Example | What to do |
 |---|---|---|
 | Catalogs outside the job's Spark session | A catalog of another data plane or tool with a table whose `LOCATION` is in this database's folder | Review the dry-run candidates. Protect the folder with `exclude_paths`. |
-| Tables the job cannot see | Tables the job's run-as user is not allowed to see. A catalog that may hide tables from its credential holds every folder as `catalog_visibility_unverified` instead | Run the job as a user who can see every table in the catalog. |
+| Tables the job cannot see | Tables the job's run-as user is not allowed to see. A catalog that may hide tables from its credential holds every folder as `catalog_visibility_unverified` instead, unless it is listed in `assume_complete_catalogs` | Run the job as a user who can see every table in the catalog. List a catalog in `assume_complete_catalogs` only when its credential sees every table. |
 | Tables of nested namespaces | A table in a namespace inside another namespace | Protect its folder with `exclude_paths`. |
 | Files a table uses outside its own folder | After `ALTER TABLE ... SET LOCATION`, the existing files stay in the old folder and the table still reads them. Files added with `add_files`, or used by a table made with `snapshot` or `migrate`, stay where they were. | Protect the old or source folder with `exclude_paths` while any table still uses it. |
 
@@ -622,12 +688,30 @@ The job sorts each folder by the listing it already made:
 | `metadata_no_uuid` | A metadata file has no table UUID. |
 | `metadata_location_mismatch` | A metadata file names another location, so its table may live elsewhere and read this folder. |
 | `metadata_unreadable` | A metadata file could not be read or parsed, its start is over 1 MiB, or only a version hint is left. |
-| `data_only_unknown_provenance` | Plain Spark output (`part-NNNNN*`, `_SUCCESS`, `*.crc`, partitions allowed) with no metadata. A path-based table or job may still read it. |
+| `data_only_unknown_provenance` | Plain Spark output (`part-NNNNN*`, `_SUCCESS`, `*.crc`, partitions allowed) with no metadata. A path-based table or job may still read it. Not kept when [`delete_plain_output_folders`](#delete_plain_output_folders) is `true`. |
 | `data_only_not_plain_output` | Data-only files that are neither scratch nor plain Spark output, or another format's state such as `_delta_log`. |
 | `inspection_incomplete` | The folder's listing or fingerprint is missing. |
 
 These folders stay kept on every later run. To delete one, remove it by hand after review, or protect it
 with `exclude_paths` to stop it being reported.
+
+### Live tables, catalogs and cleanup roots
+
+A folder that passed the checks above is still kept when a table the job read may use it, or when the job
+cannot show that it saw every table that could:
+
+| Reason | Kept because |
+|---|---|
+| `live_tables_incomplete` | Not every live table was read, so one of them may use the folder. |
+| `root_without_visible_table` | The folder is in one of a database's two cleanup roots, and no visible table of the database is stored in that root. See [Second cleanup root](#second-cleanup-root). Not kept when [`clean_roots_without_visible_tables`](#clean_roots_without_visible_tables) is `true`. |
+| `live_table_uuid` | A metadata file in the folder has the UUID of a live table, which may still read it. |
+| `live_file_referenced` | A live table's current metadata names a file in the folder, such as an older metadata file or a manifest list. |
+| `name_mapped_file_referenced` | A live table with a name mapping, which `add_files`, `migrate` and `snapshot` set, uses a data file in the folder. |
+| `name_mapped_read_incomplete` | A live table with a name mapping could not be read for the files it uses. |
+| `catalog_visibility_unverified` | A catalog of the session may hide tables from the job's credential. See [Tables of other databases and catalogs](#tables-of-other-databases-and-catalogs). |
+
+Live tables are the tables the job read in this database, the other databases and the other catalogs of its
+session.
 
 ### Confirmation over 72 hours
 
@@ -645,8 +729,11 @@ A dry-run row confirms as well as a deletion-mode row, so a job run in dry-run m
 days can delete on its first deletion-mode run. The 72 hours run from the end of the earlier run to the
 listing of this one, so a daily job confirms on its fourth or fifth run, not its third. A row that inspected nothing, such as a `too_many_folders_to_inspect`
 or `unexpected_error` row, breaks the chain, and the 72 hours start again. A `too_many_candidate_folders`
-row inspected its folders, so it keeps the chain. Rows older than 30 days are
-not read.
+row inspected its folders, so it keeps the chain. So does a `BLOCKED` row: it records what it saw and
+deleted nothing, so it keeps the chain, but only a `SUCCESS` row can start one. A run that stopped right
+before its first delete, for example on a read that took too long, is `BLOCKED` with
+`deletion_stopped_before_first_delete`, so a slow or failed check does not restart the 72 hours. A change
+to the folder still does. Rows older than 30 days are not read.
 
 | Reason | Kept because |
 |---|---|
@@ -657,6 +744,29 @@ not read.
 
 History never adds a folder. It can only confirm a folder this run listed and checked.
 
+The confirmation and the [72-hour minimum age](#72-hour-minimum-in-deletion-mode) run at the same time, not
+one after the other. Every row records the fingerprints of the folders the run inspected, also those still
+too new and those held for another reason. So a folder is due once both hold: its newest object is at least
+72 hours old, and the first `SUCCESS` run that saw it in its current state ended at least 72 hours before
+the listing. For a folder that was already old when the job first saw it, that is about 72 hours after that
+first run. A dry run starts the confirmation as well, with any `older_than_hours`, `0` included.
+
+Rows written by 0.1.6 or earlier have no `candidate_fingerprints`, so they cannot confirm a folder. After
+an upgrade, the 72 hours start with the first 0.1.7 `SUCCESS` run that inspects the folder. Run 0.1.7 in
+dry-run mode for at least 72 hours before you turn deletion on. Those runs start the confirmation and
+delete nothing.
+
+While folders wait, the row says when the first of them can go:
+
+- `awaiting_confirmation_earliest_deletion` is the end of the oldest `SUCCESS` row that saw a waiting folder
+  in its current state, plus 72 hours. A run that lists that folder after this time can delete it, if every
+  run until then sees it unchanged and its other checks still pass.
+- `awaiting_confirmation_not_started_count` counts the waiting folders that no `SUCCESS` row has seen in
+  their current state yet. Their 72 hours start at the end of the first `SUCCESS` run that sees them, which
+  may be this one.
+
+The log report gives the same under `awaiting_confirmation`.
+
 ### Deletion intent
 
 In deletion mode, before the first delete of a database, the job writes a row with `status=INTENT` and
@@ -664,7 +774,8 @@ In deletion mode, before the first delete of a database, the job writes a row wi
 then reads the row back. If the write or the read fails, nothing is deleted in that database and its row
 is `BLOCKED` with `status_reason=deletion_intent_not_recorded`. An intent row is not an outcome. The
 database's outcome is the other row of the same `run_id`. If that row is missing, the run ended during
-deletion, and later runs do not confirm the folders the intent names.
+deletion, and later runs do not confirm the folders the intent names. If that row is `BLOCKED`, the run
+sent no delete for the database, so its intent row is ignored.
 
 ### Limits
 
@@ -693,7 +804,7 @@ the "every candidate folder failed" check, so a database whose candidate folders
 since they were listed does not fail; with no other block, it records `SUCCESS` with no candidates.
 
 In deletion mode, each folder is checked again right before it is deleted, against an ownership read
-that is at most 5 minutes old, and only the objects listed in that check are deleted. A check that cannot be done, or does not finish in time, stops deletion for
+that is at most 30 minutes old, and only the objects listed in that check are deleted. A check that cannot be done, or does not finish in time, stops deletion for
 the database. See [Deletion fence](#deletion-fence).
 
 Outcome meanings:
@@ -719,19 +830,22 @@ ownership read can be minutes old by then, and storage can change while the job 
 
 ### Ownership read
 
-Before the first folder of a database, the job reads ownership again. It reads the storage of other
-databases, catalogs and tables, as at the first read, and the tables of this database. Nothing is
-reused from the first read. What any read protects stays protected. So a folder is checked against
-everything that any of these reads found.
+Before the first folder of a database, the job reads ownership again. It always reads the tables of
+this database again. For the storage of other databases, catalogs and tables, it reuses a read made in
+this run in the last 15 minutes, and reads again what is older. A read made here is reused by the next
+databases in the same way. The 30-minute limit below counts from the oldest reused read, so reuse never
+stretches it. What any read protects stays protected. So a folder is checked against everything that
+any of these reads found. Each folder is still listed again and looked up by name right before it is
+deleted, as the steps below show.
 
-The job reads ownership again when the last read started more than 4 minutes ago. That is the 5-minute
+The job reads ownership again when the last read started more than 29 minutes ago. That is the 30-minute
 limit minus twice the 30-second start margin, so the status read before the next delete still fits.
 It checks this before each later folder, and inside a folder before each status read of an object or
 directory. A read inside a folder checks that folder again, as steps 2 and 3 below do. If the folder
 is now protected and nothing in it was deleted yet, it is kept with the same reason as before its
 listing, and the job goes on with the next folder. If some of its objects were already deleted,
 deletion stops with `claimed_during_deletion`. Those objects stay deleted, and the rest stay in
-`remaining`. A read that takes more than 2.5 minutes, half the limit, stops deletion with
+`remaining`. A read that takes more than 15 minutes, half the limit, stops deletion with
 `recheck_too_slow`, and the job waits for a read no longer than that. A longer read would leave little
 time to delete, and the next read would come soon after. The job measures this age on a clock that a change of the system time cannot move. A
 table created in a candidate folder after the last read is not seen before deletion when it is in
@@ -742,7 +856,7 @@ window lasts.
 
 For each folder, in path order, the job:
 
-1. Reads ownership again, if the last read started more than 4 minutes ago.
+1. Reads ownership again, if the last read started more than 29 minutes ago.
 2. Looks up a table of this database with the folder's name, and reads its storage as the full read
    does. If its location or one of its Iceberg write paths is in the folder, the folder is kept. If its
    storage cannot be established, for example because `gc.enabled` is not true or a location provider
@@ -754,11 +868,11 @@ For each folder, in path order, the job:
 6. Reads every listed object back by its own name. If one is not found, or two listed objects have the
    same name, the folder is kept and nothing in it is deleted.
 7. Deletes the listed objects one at a time. Before each status read here, and in steps 6 and 8, it
-   reads ownership again when the last read started more than 4 minutes ago, as above. Before each
+   reads ownership again when the last read started more than 29 minutes ago, as above. Before each
    delete, it reads the object's status again.
    The size and ETag must match the listing, and the modification time must match to the second. Right
-   before the delete, it checks that at least 30 seconds of the ownership read's 5 minutes are left. It
-   waits for the delete only until the ownership read is 5 minutes old.
+   before the delete, it checks that at least 30 seconds of the ownership read's 30 minutes are left. It
+   waits for the delete only until the ownership read is 30 minutes old.
 8. When every listed object is gone, removes the folder's empty directories from the bottom up, one at
    a time. It lists each directory first. It looks at no more than 10,000 entries in all, and counts each
    entry it lists in this step once. A directory whose delete is refused, or that is not empty, is
@@ -773,7 +887,7 @@ For each folder, in path order, the job:
    If an object now has the folder's own name, this listing stops the step, as the first listing does. If
    this step cannot finish, the folder is partly deleted and deletion stops. That happens when:
    - a listing, status read or delete of a directory fails or does not finish in time;
-   - a read would start after the ownership read is 5 minutes old, or a delete in its last 30 seconds;
+   - a read would start after the ownership read is 30 minutes old, or a delete in its last 30 seconds;
    - the listing of a directory returns an object with the directory's own name, so the job cannot see
      what is below it;
    - the 10,000-entry limit is reached.
@@ -841,29 +955,31 @@ The job also stops when a check that the next delete needs cannot be done. The r
 | `other_storage_incomplete` | An ownership read of other databases, catalogs or tables failed, or found storage it could not establish, such as an unresolved table. |
 | `own_database_recheck_failed` | The tables of this database could not be read again. |
 | `own_tables_unresolved` | A table of this database could not be resolved to a storage location at an ownership read. |
-| `recheck_too_slow` | An ownership read took longer than 2.5 minutes, half the 5-minute limit. A read still running at 2.5 minutes is not waited for, and its result is ignored. |
+| `recheck_too_slow` | An ownership read took longer than 15 minutes, half the 30-minute limit. A read still running at 15 minutes is not waited for, and its result is ignored. |
 | `claimed_during_deletion` | Ownership read again in the middle of a folder protects that folder after some of its objects were deleted. Those stay deleted, and the rest stay in `remaining`. Before the first delete, the folder is kept instead. |
 | `name_probe_failed` | The lookup of a table named like the folder failed, found a location or write path with no scheme and bucket, or found a table whose storage cannot be established. |
-| `snapshot_expired_during_deletion` | The ownership read became more than 5 minutes old while a folder was being deleted, including while its empty directories were removed, or less than 30 seconds of the 5 minutes were left before the next delete. |
-| `read_timed_out` | A storage or catalog read needed before the next delete was still running when the ownership read reached its 5-minute limit, or a delete or read was not started because no time was left. The job stopped waiting and ignored the result. |
+| `snapshot_expired_during_deletion` | The ownership read became more than 30 minutes old while a folder was being deleted, including while its empty directories were removed, or less than 30 seconds of the 30 minutes were left before the next delete. |
+| `read_timed_out` | A storage or catalog read needed before the next delete was still running when the ownership read reached its 30-minute limit, or a delete or read was not started because no time was left. The job stopped waiting and ignored the result. |
 
 What the row says depends on whether anything was deleted:
 
 - If a folder or an object was deleted, or a delete may still complete, the row is `FAILED` with
   `status_reason=deletion_stopped_at_recheck`. `deleted_folders` lists the folders deleted before the
-  stop. The row also has `deletion_stop_cause`, `ownership_snapshot_max_age_seconds=300`, the folders
+  stop. The row also has `deletion_stop_cause`, `ownership_snapshot_max_age_seconds=1800`, the folders
   not tried in `folder_not_attempted_*`, and the partly deleted folder, if there is one. See
   [Partial deletion](#partial-deletion).
 - If nothing was deleted, the row is the same as when the first read finds the same problem. An
   ownership read that finished but left the storage of other databases unknown gives `BLOCKED` with
   `other_database_storage_unknown` or `other_table_unresolved`, and this row also has
   `deletion_stop_cause`. A database that is gone gives `SKIPPED` with `database_not_found`. Any other
-  stop gives `FAILED` with `status_reason=unexpected_error`, and `error_message` says what stopped.
+  stop, such as a read that took too long or failed, gives `BLOCKED` with
+  `status_reason=deletion_stopped_before_first_delete`. The WARN log says what stopped. This row keeps the
+  [confirmation](#confirmation-over-72-hours) of earlier runs, because nothing was deleted.
 
 ### Time limit
 
 The job waits for each catalog or storage read in these checks, and for each delete, only until the
-ownership read is 5 minutes old. It starts no read after that. It starts no delete in the last 30
+ownership read is 30 minutes old. It starts no read after that. It starts no delete in the last 30
 seconds before that, so a delete it sends usually returns in time. If a read does not finish in time,
 the job stops deleting for that database and ignores the late result. When the 30 seconds are reached,
 the folder stops partly deleted with `snapshot_expired_during_deletion`. The object that was next stays
@@ -873,7 +989,7 @@ A delete call is more than one request. Inside it, the storage client first read
 then sends the delete request, and then checks the parent directory. It may retry each of them. So the
 request can go out at any time until the call returns. The 30 seconds are not a bound: a call can take
 longer, for example while the client retries. A delete that returned in time counts as deleted, so it
-returned before the ownership read was 5 minutes old. A delete still running at that point is not
+returned before the ownership read was 30 minutes old. A delete still running at that point is not
 waited for. Its object is reported in an unknown state, the row is `deletion_failed`, and deletion
 stops for that database.
 
@@ -884,11 +1000,11 @@ See [Versioned buckets](#versioned-buckets).
 
 These waits are bounded this way:
 
-- the ownership read, and the read of this database's tables, for at most 2.5 minutes from the start of that read;
+- the ownership read, and the read of this database's tables, for at most 15 minutes from the start of that read;
 - the lookup of a table named like the folder;
 - the listing before deletion, and every status read of an object;
 - every object delete;
-- the listing, status reads and deletes of empty directories. Once the ownership read is more than 5
+- the listing, status reads and deletes of empty directories. Once the ownership read is more than 30
   minutes old, none of these starts, and no directory delete starts in its last 30 seconds. The folder
   is then partly deleted, and its empty directories stay.
 
@@ -897,14 +1013,18 @@ everything before deletion starts, such as the first ownership read and the insp
 job sets no timeout or retry setting of the storage client or the catalog client. Their own limits
 apply inside each call.
 
-The 5-minute limit is fixed in the code. It and the 30-second margin are provisional: neither has been
-measured on a real deployment yet. A full ownership read has to finish within 2.5 minutes, half the
-limit. If it does not, every deletion run stops at the first read with `recheck_too_slow`, and nothing
-is deleted. After a read, deleting goes on until the read is 4 minutes old, and the job then reads
-again. So a read of R minutes leaves about 4 minus R minutes of deleting per read. To see
-how long a read takes, look at the log line "Checked N table(s) of other databases ... in X ms". It
-leaves out the reads of database locations. `ownership_refresh_count` on the row says how many times
-ownership was read again during deletion.
+The 30-minute limit is fixed in the code. Version 0.1.7 raised it from 5 minutes: on a dev cluster with
+about 3,000 namespaces, reading the locations of other databases alone took 210 seconds, more than the
+old 2.5-minute budget, so every deletion run stopped before its first delete. A full ownership read has
+to finish within 15 minutes, half the limit. If it does not, every deletion run stops at the first read
+with `recheck_too_slow`, and nothing is deleted. After a read, deleting goes on until the read is 29
+minutes old, and the job then reads again. So a read of R minutes leaves about 29 minus R minutes of
+deleting per read. The longer limit also widens the race window below from 5 to 30 minutes. How long a
+full read takes grows with the number of namespaces and tables and with the catalog's response time. To
+see it, look at the log line "Checked N table(s) of other databases ... in X ms", which leaves out the
+reads of database locations, and at the "Read timings after ..." lines. Those give the number, total time
+and slowest time of each kind of catalog call, and the most catalog calls that ran at once.
+`ownership_refresh_count` on the row says how many times ownership was read again during deletion.
 
 ### Object limit
 
@@ -915,8 +1035,9 @@ A folder above the limit is held, not deleted, for two reasons:
 
 - Time. The job deletes object by object, with about five storage requests per object. If each request
   takes 5 to 50 ms, 10,000 objects take about 4 to 42 minutes. The job starts no delete in the last 30
-  seconds of its 5-minute ownership read, so a slow folder stops partly deleted, which is worse than
-  kept. At 100,000 objects, almost every such folder would stop partly deleted. The removal of empty
+  seconds of its 30-minute ownership read and reads ownership again inside the folder once that read is 29
+  minutes old. A read again that fails, is too slow or protects the folder stops it partly deleted, which
+  is worse than kept. At 100,000 objects, almost every such folder would stop partly deleted. The removal of empty
   directories after the objects has to finish in the same time. It costs a few requests per directory,
   so a folder with many directories can stop partly deleted even below 10,000 objects.
 - Memory. The job keeps every listed key of the folder while it deletes it: about 9 MiB for 10,000
@@ -934,7 +1055,7 @@ read.
 
 | Race | Window | What the job does | Status |
 |---|---|---|---|
-| A table or database registered in a candidate folder after the last ownership read | From the start of that read until each delete request lands. For a delete the job counted as done, that is at most 5 minutes. A delete the job stopped waiting for can land later, with no bound. | A table of this database with the folder's name is kept if its location or a write path is in the folder when the job looks the name up. One whose storage cannot be established stops deletion. A new object written before the listing keeps the folder as changed. A new object written after the listing is never deleted, but the listed objects are. When the removal of empty directories finds the new object, the folder is reported partly deleted and the row names it as unlisted. One written after the job last looked at that place is not found, and the folder is reported deleted. When that step does not finish, the row has `partially_deleted_folder_directory_cleanup=not_finished` and may not name it. Any other new owner is not seen, and the folder is deleted. | Residual. Fixed for the name lookup and a new object before the listing. Fails closed for a new object after it. |
+| A table or database registered in a candidate folder after the last ownership read | From the start of that read until each delete request lands. The first read before deletion reuses reads of other databases and catalogs that started at most 15 minutes earlier, so for those the window starts at the oldest reused read. For a delete the job counted as done, that is at most 30 minutes. A delete the job stopped waiting for can land later, with no bound. | A table of this database with the folder's name is kept if its location or a write path is in the folder when the job looks the name up. One whose storage cannot be established stops deletion. A new object written before the listing keeps the folder as changed. A new object written after the listing is never deleted, but the listed objects are. When the removal of empty directories finds the new object, the folder is reported partly deleted and the row names it as unlisted. One written after the job last looked at that place is not found, and the folder is reported deleted. When that step does not finish, the row has `partially_deleted_folder_directory_cleanup=not_finished` and may not name it. Any other new owner is not seen, and the folder is deleted. | Residual. Fixed for the name lookup and a new object before the listing. Fails closed for a new object after it. |
 | A table that takes over the files already in a folder and writes nothing new: `CREATE TABLE ... LOCATION`, `register_table`, `ALTER TABLE ... SET LOCATION` | The same window. Before the last read, the folder is kept. | No new object shows the change, so the folder is deleted. | Residual |
 | `add_files`, or a table that reads files outside its own folder | The whole run | Never seen. Protect such folders with `exclude_paths`. | Residual |
 | A catalog outside the job's Spark session, a table the job cannot see, or another engine that writes to the bucket | The whole run | Never seen. See [What deletion mode can and cannot prove](#what-deletion-mode-can-and-cannot-prove). | Residual |
@@ -1087,18 +1208,43 @@ cleanup root. See [Cleanup root with no visible table](#cleanup-root-with-no-vis
 ### Second cleanup root
 
 A database can keep tables in two folders: its location `<warehouse>/<database>.db`, and the REST
-namespace folder `<warehouse>/<database>`. When the tables sit under more than one parent location, the
-job adds `<warehouse>/<database>` as a second cleanup root only when all of these hold:
+namespace folder `<warehouse>/<database>`. When the scan root above is one of these two folders, the job
+makes the other one a second cleanup root when all of these hold:
 
 - the database location ends in `.db`, and the other folder is the same path without `.db`;
 - the catalog derives `<warehouse>/<database>` as this database's REST namespace folder
   (`rest_namespace_root=derived`);
-- at least one table the job can see has its verified location inside that folder, and no table
-  location is that folder or above it. A folder named only for an unresolved table never counts.
+- no table location of this database is either folder or above it.
 
-If the database location holds no visible table, the second folder is the only cleanup root. Otherwise
-both are. The bucket-root and warehouse-root checks above apply to both folders. No setting turns this on
-or off.
+So both folders are cleanup roots, whichever of them holds the tables: tables only in `<database>.db`,
+only in `<database>`, in both, or in one of them plus tables elsewhere. Before 0.1.7, the folder with no
+table of its own was report-only, and its orphans were never deleted. In 0.1.7 that folder is listed and
+checked, but its folders are kept by default, as the next paragraphs explain.
+
+Only one of the two folders needs a visible table for the database to be cleaned. A visible table in
+either folder shows that the catalog read sees this database, so the database is not blocked, and the
+folder with the table is cleaned as usual.
+
+The folder with no visible table of its own belongs to the database only by two rules: the database
+location, and the folder the catalog derives for the namespace without `.db`. The REST catalog lists a
+namespace only while it has tables, so after the last drop nothing else in the catalog points to that
+folder. A table the job cannot see there, for example one registered through a catalog outside the job's
+Spark session, would look like a dropped table. So by default every child folder of that folder is kept as
+`root_without_visible_table`. It is still listed, inspected and reported, and its fingerprint is recorded,
+so the 72-hour confirmation runs while it is kept.
+
+To clean that folder too, set [`clean_roots_without_visible_tables`](#clean_roots_without_visible_tables)
+to `true`. Its child folders then go through the storage holds, the 72-hour confirmation and the deletion
+fence like the other folder's. A table the job cannot see is then not protected by ownership: an Iceberg
+table folder with its own metadata is deleted like any orphan, and only plain Spark output is held, as
+`data_only_unknown_provenance`, unless `delete_plain_output_folders` is `true`. A table of another database
+stored at `<warehouse>/<database>`, such as `default.<database>`, always protects everything in it (see
+[Tables of other databases and catalogs](#tables-of-other-databases-and-catalogs)).
+
+If only one of the two folders can be listed, it needs a visible table of its own, as any single cleanup
+root does. The bucket-root and warehouse-root checks above apply to both folders. No setting turns the
+second cleanup root on or off. `clean_roots_without_visible_tables` only decides whether the folders of a
+root with no visible table are kept.
 
 With two cleanup roots:
 
@@ -1111,7 +1257,8 @@ With two cleanup roots:
 - Exclusions, the [checks of other databases and catalogs](#tables-of-other-databases-and-catalogs), their
   final read and the pre-delete recheck apply to both folders. An unresolved table, or other storage that
   cannot be read under either folder, blocks deletion in both.
-- `storage_scan_location` is the first folder that was listed. `diagnostic_details` lists both.
+- The folder with a visible table comes first. `storage_scan_location` is the first folder that was
+  listed. `diagnostic_details` lists both.
 
 When the second folder does not qualify, it stays a [report-only root](#additional-storage-roots-report-only),
 and `managed_root_status` gives the reason.
@@ -1119,6 +1266,12 @@ and `managed_root_status` gives the reason.
 Upgrading from 0.1.5: a database with tables in both folders now also deletes orphans in
 `<warehouse>/<database>`, and the candidate limit counts both folders. Run dry-run first and review the
 candidates.
+
+Upgrading from 0.1.6: a database whose tables all sit in `<warehouse>/<database>.db` now also lists
+`<warehouse>/<database>` when the catalog derives that folder. Its folders are kept as
+`root_without_visible_table` unless `clean_roots_without_visible_tables` is `true`. The same holds the other
+way round, for a database whose tables all sit in `<warehouse>/<database>`. Run dry-run first and review the
+candidates there.
 
 ### Additional storage roots (report only)
 
@@ -1295,7 +1448,7 @@ slow write delays the run but does not sit between a check and a delete.
 | `runtime_domain` | Runtime IOMETE domain exposed through `IOMETE_DOMAIN`, for example `fde`. |
 | `runtime_user` | Runtime Spark user exposed through `SPARK_USER`. This is useful for comparing the audit row with the run-as user shown in the platform UI. Read from the env var rather than `SparkContext.sparkUser()` so the value remains the run-as identity even when Spark is configured with proxy-user impersonation. |
 | `status` | High-level outcome: `SUCCESS`, `SKIPPED`, `BLOCKED`, or `FAILED`. `INTENT` marks a [deletion intent](#deletion-intent) row, which is not an outcome. |
-| `status_reason` | More specific reason for the outcome, such as `database_not_found`, `database_location_missing`, `too_many_candidate_folders`, `too_many_folders_to_inspect`, `unresolved_catalog_ownership`, `database_location_contains_warehouse_root`, `partial_scan_coverage`, `deletion_failed`, `deletion_stopped_at_recheck`, `audit_integrity_lost`, `deletion_intent_not_recorded`, `deletion_intent`, or `unexpected_error`. See [Object-storage scan root](#object-storage-scan-root) for the scan-root reasons. |
+| `status_reason` | More specific reason for the outcome, such as `database_not_found`, `database_location_missing`, `too_many_candidate_folders`, `too_many_folders_to_inspect`, `unresolved_catalog_ownership`, `database_location_contains_warehouse_root`, `partial_scan_coverage`, `deletion_failed`, `deletion_stopped_at_recheck`, `deletion_stopped_before_first_delete`, `audit_integrity_lost`, `deletion_intent_not_recorded`, `deletion_intent`, or `unexpected_error`. See [Object-storage scan root](#object-storage-scan-root) for the scan-root reasons. |
 | `error_message` | The error that ended processing of this database, cleaned and cut to at most 1000 characters. It names the classes of the causes but not their messages. See [Error messages and logs](#error-messages-and-logs). |
 | `older_than_hours` | The age threshold the run used for candidate detection. In deletion mode this is at least 72, even when the configured value is lower; the configured value is in `diagnostic_details` as `configured_older_than_hours`. See [72-hour minimum in deletion mode](#72-hour-minimum-in-deletion-mode). |
 | `cutoff_time` | Calculated timestamp used to decide whether a folder is old enough to be considered. Null when no age check ran. |
@@ -1362,6 +1515,8 @@ too_new_count
 too_new_paths_sample
 <storage_hold>_count
 <storage_hold>_paths_sample
+awaiting_confirmation_earliest_deletion
+awaiting_confirmation_not_started_count
 held_folder_count
 held_folder_counts
 folder_not_found_at_deletion_count
@@ -1427,7 +1582,7 @@ deleting. See [Tables of other databases and catalogs](#tables-of-other-database
 
 The `folder_not_attempted`, `deletion_stop_cause` and `ownership_snapshot_max_age_seconds` keys appear
 when the fence stopped deletion for the database. `deletion_stop_cause` is one of the
-[stop causes](#stops), `ownership_snapshot_max_age_seconds` is the 5-minute limit in seconds, and
+[stop causes](#stops), `ownership_snapshot_max_age_seconds` is the 30-minute limit in seconds, and
 `folder_not_attempted` names the candidates the job did not reach. `ownership_refresh_count` appears
 when ownership was read again during deletion, after the first read of the fence.
 
@@ -1456,10 +1611,12 @@ Storage root keys follow `scan_plan_status`:
   `storage_scan_location`. `cleanup_root_folder_counts` has one `<location>=<child folders>` line for
   each of them that exists.
 - `managed_root_status` says whether `<warehouse>/<database>` is a
-  [second cleanup root](#second-cleanup-root): `not_applicable` (every visible table is under the first
-  cleanup root, or the database location has no `.db` suffix), `used`, or `refused:<reason>`. The reasons
-  are `rest_root_not_derived`, `rest_root_differs`, `no_visible_table`, `table_at_or_above_root` and
-  `listing_failed`.
+  [second cleanup root](#second-cleanup-root): `not_applicable` (the scan root is neither the database
+  location nor the same path without `.db`, or the database location has no `.db` suffix), `used`, or
+  `refused:<reason>`. The reasons
+  are `rest_root_not_derived`, `rest_root_differs`, `table_at_or_above_root` and `listing_failed`.
+  0.1.6 also had `no_visible_table`; 0.1.7 no longer refuses for it. Since 0.1.7 the second folder can also
+  be the database location itself, when every table is in the folder without `.db`.
 
 Path lists are sampled to avoid writing very large audit rows.
 
@@ -1482,6 +1639,8 @@ by reason:
   `empty_folder`, `too_new`, `unknown_age`, `too_many_objects`, then the [storage holds](#storage-holds)
   (`inspection_incomplete`, `metadata_view`, `metadata_unreadable`, `metadata_no_uuid`,
   `metadata_location_mismatch`, `data_only_unknown_provenance`, `data_only_not_plain_output`,
+  `live_tables_incomplete`, `root_without_visible_table`, `live_table_uuid`, `live_file_referenced`,
+  `name_mapped_file_referenced`, `name_mapped_read_incomplete`, `catalog_visibility_unverified`,
   `confirmation_no_job_id`, `confirmation_history_unreadable`, `confirmation_path_not_exact`,
   `awaiting_confirmation`), then the `folder_kept_<reason>` reasons.
   Each reason's own keys list its folders.
@@ -1524,6 +1683,7 @@ It is one line in the log. It is not logged for a database with an unresolved ta
 | The deletion fence kept some folders | `SUCCESS` | Each kept folder is named in `folder_kept_<reason>_paths_sample`; other folders are still deleted; see [Kept folders](#kept-folders) |
 | Every folder with no verified owner was held | `SUCCESS` | Nothing deleted; one warning names each reason; see [Held folders](#held-folders) |
 | An earlier audit write in the same run failed | `BLOCKED` | `status_reason=audit_integrity_lost`; see [Audit write failures](#audit-write-failures) |
+| The check right before the first delete stopped, for example on a slow or failed read | `BLOCKED` | `status_reason=deletion_stopped_before_first_delete`; nothing is deleted; the 72-hour confirmation is kept; see [Stops](#stops) |
 | The deletion intent row could not be written or read back | `BLOCKED` | `status_reason=deletion_intent_not_recorded`; nothing is deleted; see [Deletion intent](#deletion-intent) |
 | No visible table is stored under the cleanup root | `BLOCKED` | `status_reason=cleanup_root_has_no_visible_table`; candidates are reported, nothing is deleted |
 | The storage of other databases could not be established | `BLOCKED` | `status_reason=other_database_storage_unknown`; candidates are reported, nothing is deleted; see [Storage of other databases and Iceberg write paths](#storage-of-other-databases-and-iceberg-write-paths) |
@@ -1669,6 +1829,12 @@ nothing in it can be checked against a known table. The database is then recorde
 and when there are no candidates. The candidates are still listed in the audit row and the log, and the
 log's `DELETION` section gives the reason.
 
+The two folders of one database are the one exception (see [Second cleanup root](#second-cleanup-root)):
+when both are listed, only one of them needs a visible table, because its tables show that the catalog read
+sees this database. The other may hold none, because its tables were all dropped. Its child folders are
+then kept as `root_without_visible_table`, unless `clean_roots_without_visible_tables` is `true`. A folder
+listed alone needs a visible table of its own.
+
 ---
 
 ## Storage of other databases and Iceberg write paths
@@ -1715,12 +1881,20 @@ built from the session's settings, so it uses the same authentication, with Spar
 that catalog does not offer the view endpoints, its views can't be listed, so its reads fail and the database
 is `BLOCKED`.
 
+Unity Catalog is not supported in 0.1.7. On the version tested, its Iceberg endpoint shows only part of
+what Unity stores: Delta tables and volumes are not listed there, and it does not offer the endpoint that
+lists views. So the job cannot read it in full. While a Unity catalog is in the job's Spark session, every
+database with a folder to check is `BLOCKED` with `other_database_storage_unknown`, and nothing is
+deleted. Listing Unity in `assume_complete_catalogs` does not change this, and the statement would not be
+true for Unity. No setting cleans a database while Unity is in the session.
+
 Such a catalog only shows what its credential may see, so a read that succeeds does not show that it listed
 every table. Its tables still protect their folders, but a table it hides looks like a dropped one. So while
 any catalog of the session other than `spark_catalog`, an IOMETE-managed REST catalog or a JDBC catalog is in
 the session, every folder that passes the other checks is held as `catalog_visibility_unverified`, whatever it
 holds: own table metadata, commit scratch or anything else. Nothing is deleted under any cleanup root of the
-database, and the dry run still reads every catalog and reports every other hold. For those catalogs:
+database, and the dry run still reads every catalog and reports every other hold. A catalog listed in
+[`assume_complete_catalogs`](#assume_complete_catalogs) does not cause this hold. For those catalogs:
 
 - a warehouse at or inside the cleanup root is protected whole;
 - the storage of their databases is protected with the rules above;
@@ -1733,11 +1907,31 @@ databases or tables of one of these catalogs cannot be read, the database is `BL
 `status_reason=other_database_storage_unknown`. The same happens for an IOMETE-managed REST catalog with
 no `warehouse`: it stores each database under `<warehouse>/<database>`, and that folder is unknown.
 
+A namespace of a catalog other than `spark_catalog` that was read fine but has no `location` property, and
+whose catalog is not an IOMETE-managed REST catalog, has no folder of its own to protect. It does not block
+the database. Its tables are still read, and each protects its own location. Before 0.1.7, such a namespace,
+for example a `default` namespace with no location, blocked every database with
+`other_database_storage_unknown`. A location that could not be read still blocks.
+
 The first read is shared by every configured database. A read that fails, or that could not read a
-database location or found an unresolved table, is not kept, so the next database reads again. Reading costs about one catalog lookup per table. The tables of up to 8
-databases are read at a time, and the namespaces of an Iceberg REST catalog are listed 8 at a time; the
-metastore serves one call at a time. Results are used in the same order as a one-by-one read. After the
-first failed read, databases not yet started are not read. The log reports each store's database count
+database location or found an unresolved table, is not kept, so the next database reads again. A namespace
+with no location of its own counts as read, so it does not cause this. Reading costs about one catalog lookup
+per table. A database is asked for its tables only in the stores that listed it, and without a second
+lookup of its location. The tables of up to 8 databases are read at a time, and the namespaces of an
+Iceberg REST catalog are listed 8 at a time. Across all these reads, the job makes at most 8 calls to
+Iceberg catalog services at once. On a dev cluster, 16 calls at once were not faster: the catalog's own
+database was the limit, so each call took twice as long. The metastore serves one call at a time. Results
+are used in the same order as a one-by-one read.
+
+When a folder is left that this database's tables and the exclusions do not cover, the job first reads the
+database lists of the other catalogs of the Spark session. For each one that lists a database, it asks the
+server for a namespace that does not exist. A catalog whose list can't be read, or whose server does not
+report that namespace missing, blocks deletion at once. This catalog's own database list, which can take
+minutes, is then not read, and the report names the catalog under `Unreadable`. A folder of another database
+is then listed as untracked, because other databases were not read. The other catalogs are read before the
+other databases of this catalog, and a catalog whose client is not known to be safe from several threads is
+read first. After the first failed read, databases not yet started are not read, and the report shows them
+as `Not checked`. The log reports each store's database count
 and time, progress every 30 seconds on long reads, and how many tables were checked and how long it took.
 When every folder already has an owner, nothing is read.
 
@@ -1756,8 +1950,8 @@ there. The WARN log has the details. The report shows the same entry as `Unreada
 `OWNERSHIP CHECKS`.
 
 Another database can claim a folder while the run is going. So right before a database deletes its
-first folder, the job reads all of this again, with nothing reused from the first read. It reads again
-once that read is more than 4 minutes old, before a later folder or inside one. See [Deletion fence](#deletion-fence).
+first folder, the job reads this again, reusing reads of other databases that are at most 15 minutes old.
+It reads again once that read is more than 29 minutes old, before a later folder or inside one. See [Deletion fence](#deletion-fence).
 Iceberg catalogs cache the tables they load, so before every table read the job drops that table's
 cached copy, and the read comes from the catalog. This also applies to the read of the database's own
 tables in the fence. If the copy cannot be dropped, the read fails. A candidate folder that is now
@@ -1815,6 +2009,13 @@ treated as its verified location. Any other error leaves the table with no known
 
 The log report lists each unresolved table with the reason it could not be resolved and, when there is
 one, its known folder.
+
+A known folder is not enough to unblock the database. It shows where the table's metadata was, not that
+the table uses nothing else: its data files, older metadata or write paths can be in other folders. Only a
+table the job can read shows all of that. To clear the block, make the table readable again, for example by
+restoring its metadata file, or drop it from the catalog. When `DROP TABLE` fails because the metadata file
+is missing, that is a catalog problem, not a cleanup one. Ask your platform administrator to remove the
+table entry. The next run then reads the database again.
 
 The inspection limit is still checked first. If the number of unmatched folders exceeds the larger of
 `100` and `max_candidate_folders_per_database`, the database is reported as `SKIPPED` with
@@ -1880,6 +2081,13 @@ bucket lifecycle rules:
 - expire noncurrent versions after a set number of days (`NoncurrentVersionExpiration`);
 - remove delete markers that have no versions left (`ExpiredObjectDeleteMarker`).
 
+Some object stores, MinIO among them, still list a folder whose objects all have delete markers. The job
+reports such a folder as `empty_folder` and never deletes it, but it still counts toward the inspection
+limit described in [`max_candidate_folders_per_database`](#max_candidate_folders_per_database). Each
+deletion adds such folders, and once a database has more folders with no verified owner than the limit,
+every later run skips it with `too_many_folders_to_inspect`. The two lifecycle rules above remove these
+folders once their noncurrent versions expire.
+
 With versioning enabled, the noncurrent-version window is also the recovery window for anything the
 job deletes. Before it expires, a deleted folder can be restored from its earlier versions. With
 versioning suspended, objects written while it was suspended have no earlier version, so they cannot be
@@ -1931,6 +2139,10 @@ Before enabling deletion, verify that each candidate folder:
 - Is not protected by `exclude_database_folders`.
 - Is expected to be removed.
 - Is not an active table folder recreated at the same location.
+
+Then keep the job running in dry-run mode, on its usual schedule, for at least 72 hours. Those runs start
+the [confirmation over 72 hours](#confirmation-over-72-hours). Rows of 0.1.6 and earlier do not count. The
+row's `awaiting_confirmation_earliest_deletion` says when the first waiting folder can be deleted.
 
 ### 3. Enable deletion explicitly
 
@@ -2012,7 +2224,7 @@ Before enabling deletion mode, run the job in dry-run mode and validate the outp
 | T47 | Deletion mode, 3 confirmed folders older than 72 hours, 9 folders 48 hours old, `max_candidate_folders_per_database=3` | The 3 old folders are deleted and `too_new_count=9`. With a limit of `2`, `SKIPPED` with `too_many_candidate_folders`, `due_for_deletion_count=3`, nothing deleted |
 | T47b | 101 folders with no verified owner, `max_candidate_folders_per_database=10` | `SKIPPED` with `too_many_folders_to_inspect`; no folder is listed. With a limit of `101`, all are inspected |
 | T48 | Every folder with no verified owner is held, for example because each is too new or empty | `SUCCESS`, nothing deleted; one warning names each reason and its count; `held_folder_counts` has the same counts |
-| T49 | Deletion mode, and the first ownership read of the fence takes more than 2.5 minutes | `FAILED` with `unexpected_error`; nothing deleted; `error_message` says the ownership recheck took more than the 150 s a read may use of the 300 s limit |
+| T49 | Deletion mode, and the first ownership read of the fence takes more than 15 minutes | `BLOCKED` with `deletion_stopped_before_first_delete`; nothing deleted; the WARN log says the ownership recheck took more than the 900 s a read may use of the 1800 s limit. The next run, after the read is fast again, deletes without a new 72-hour wait |
 | T50 | Deletion mode, and the ownership read fails after one folder was deleted | `FAILED` with `deletion_stopped_at_recheck`; `deleted_folders` lists that folder; `deletion_stop_cause` and `folder_not_attempted_paths_sample` are on the row |
 | T51 | Dry run on the target image, with a candidate folder whose name holds a quote and `${x}` | `candidate_folders` on the audit row holds the folder path exactly as it is in storage |
 
@@ -2110,6 +2322,34 @@ means the job keeps the folder or stops deleting, with a test. **Residual** mean
 the bullet says why and what covers it instead. **Scope** means something the job does not try to do. No
 bullet is a release blocker.
 
+- **Residual.** A table registered at a candidate folder after the last ownership read is seen only if it is
+  a table of this database with the folder's name. Since 0.1.7 that read can be up to 30 minutes old, so the
+  window is up to 30 minutes, for a folder that has been unclaimed and unchanged for at least 72 hours.
+- **Residual.** A catalog listed in `assume_complete_catalogs` is trusted to show every table. A table it hides
+  from the job's credential looks dropped. The job cannot check this.
+- **Residual.** With `delete_plain_output_folders` on, data written by path under a cleanup root and read by
+  path is not protected. No catalog records it.
+- **Fails closed.** A deletion run whose first ownership read of the fence takes more than 15 minutes, or fails,
+  records `BLOCKED` with no deletion. That row keeps the 72-hour confirmation, but a read that is always that
+  slow still means the job never deletes. The log line "Checked N table(s) of other databases ... in X ms" and
+  the "Read timings after ..." lines show the read time.
+- **Fails closed.** When a database has two cleanup roots and one of them holds no visible table of the
+  database, that root's folders are kept as `root_without_visible_table`. A table the job cannot see may be
+  stored there. Its orphans stay until `clean_roots_without_visible_tables` is set.
+- **Residual.** With `clean_roots_without_visible_tables` on, a table stored in such a root that the job cannot
+  see looks dropped, and its folder can be deleted after the 72-hour confirmation. The job cannot check this.
+- **Fails closed.** Unity Catalog is not supported. While it is in the job's Spark session, every database with
+  a folder to check is `BLOCKED`, and nothing is deleted. See
+  [Tables of other databases and catalogs](#tables-of-other-databases-and-catalogs).
+- **Restarts confirmation.** Rows of 0.1.6 and earlier have no fingerprints, so the 72 hours start with the
+  first 0.1.7 run that inspects a folder.
+- **Residual.** The fence reuses reads of other databases up to 15 minutes old. A table another database
+  registers at a folder after that read is not seen until the next read. This database's tables, and a table
+  named like the folder, are always read again.
+- **Restarts confirmation.** A run that fails before it inspects any folder writes a row with no fingerprints,
+  and that row restarts the 72 hours.
+- **Scope.** Catalogs outside the job's Spark session, other data planes and other engines that write to the
+  bucket are not seen.
 - **Scope.** `exclude_paths` supports full physical storage paths only.
 - **Scope.** `exclude_database_folders` supports database-scoped immediate child folder names in `database.folder` format.
 - **Scope.** Table names or folder names alone are not supported because they can be ambiguous across databases.
@@ -2134,14 +2374,14 @@ bullet is a release blocker.
   may be used. The job then reads ownership again in the middle of the folder and goes on. If that read
   fails, is too slow or protects the folder, the folder is left partly deleted, and deletion stops with
   `deletion_stopped_at_recheck` and the cause. The job starts no delete in the last 30 seconds of a read's
-  5 minutes, which stops the folder the same way with `snapshot_expired_during_deletion`. The row lists
+  30 minutes, which stops the folder the same way with `snapshot_expired_during_deletion`. The row lists
   exactly which objects were deleted and which remain. One delete call can take longer than those 30 seconds, for example while the storage client
   retries. The folder then ends as `deletion_failed` instead. That object is in `unknown_state`, and its
   delete may still land after the limit, as the next bullet says. The limit is provisional. See
   [Object limit](#object-limit).
 - **Fails closed, and residual for a delete still running.** Time limit. The job measures the age of its
   ownership read on a clock that a change of the system time cannot move. It waits for each catalog or storage
-  read and each delete only until that read is 5 minutes old, starts no read after that, and starts no delete
+  read and each delete only until that read is 30 minutes old, starts no read after that, and starts no delete
   in the last 30 seconds before it. If a read does not finish in time, the job stops deleting for that database
   and ignores the late result.
   Inside a delete call, the storage client reads the object's status and may retry before and after it sends
@@ -2166,7 +2406,7 @@ bullet is a release blocker.
   close the case beside the folder, not the one inside it. Older versions deleted each folder with one
   recursive delete. That deleted such an object inside the folder whenever it was written, and an object at
   the folder's own name whenever one was there. Bucket versioning is the way back. No directory delete
-  starts in the last 30 seconds of the ownership read's 5 minutes, and the folder is then reported partly
+  starts in the last 30 seconds of the ownership read's 30 minutes, and the folder is then reported partly
   deleted.
 - **Fails closed.** On S3A, the listing of a directory returns an object of the same name only when nothing is
   listed below the directory. Other stores may return it in other cases. So when the removal of empty
