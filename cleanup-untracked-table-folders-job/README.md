@@ -1456,7 +1456,7 @@ slow write delays the run but does not sit between a check and a delete.
 | `cutoff_time` | Calculated timestamp used to decide whether a folder is old enough to be considered. Null when no age check ran. |
 | `max_candidate_folders_per_database` | Configured limit on the folders due for deletion in one database. |
 | `unresolved_table_count` | Number of catalog tables in this database whose storage location could not be read during discovery. Reported whatever the row's `status_reason` is, so filter on `unresolved_table_count > 0` to find affected databases. It is `0` when the count is unknown: when discovery itself failed, or when the pre-delete recheck found new unresolved tables, in which case the number is in `error_message`. Both are `FAILED` rows, so check `FAILED` rows as well. |
-| `candidate_folder_count` | Number of folders confirmed as untracked and eligible for deletion. Reserved for confirmed deletion-eligible candidates, so it stays `0` when table storage ownership could not be fully verified. |
+| `candidate_folder_count` | Number of folders with no verified owner that passed the age check. Folders held by a storage check, such as `awaiting_confirmation`, are included, so a deletion run may delete fewer. It stays `0` when table storage ownership could not be fully verified. |
 | `potentially_untracked_folder_count` | Number of storage folders that matched no verified table location while at least one table's storage location was unresolved. These folders are reported for review only. They are not confirmed untracked and are never deletion candidates, which is why they are counted separately from `candidate_folder_count`. On a `too_many_folders_to_inspect` row this is the count that exceeded the inspection limit, before any age check. |
 | `candidate_object_count` | Number of objects found under candidate folders. |
 | `candidate_total_size_bytes` | Total size in bytes under candidate folders. |
@@ -2144,6 +2144,8 @@ Before enabling deletion, verify that each candidate folder:
 - Is not protected by `exclude_database_folders`.
 - Is expected to be removed.
 - Is not an active table folder recreated at the same location.
+- Is not under `FOLDERS HELD BY STORAGE CHECKS` in the report. The `UNTRACKED STORAGE FOLDERS` list and the
+  `candidate_folders` column also show the folders that those checks keep.
 
 Then keep the job running in dry-run mode, on its usual schedule, for at least 72 hours. Those runs start
 the [confirmation over 72 hours](#confirmation-over-72-hours). Rows of 0.1.6 and earlier do not count. The
@@ -2368,6 +2370,10 @@ the bullet says why and what covers it instead. **Scope** means something the jo
 - **Not tested.** IOMETE 3.19. The catalog calls this job makes were compared with the 3.19 source code, but
   the job was not run on a 3.19 platform. Start there in dry-run mode, and check that the report names the
   catalogs and tables you expect. Deletion itself was tested on an isolated test cluster only.
+- **Fails closed.** A platform that does not set `IOMETE_EXTERNAL_JOB_ID` in the driver gives the job no way to
+  match earlier runs, so every folder that passes the other checks is held as `confirmation_no_job_id` and
+  nothing is deleted. The 3.19.0 source code does not set it. The log line `Runtime identity env vars` shows
+  whether it is set.
 - **Residual.** A table registered at a candidate folder after the last ownership read is seen only if it is
   a table of this database with the folder's name. Since 0.1.7 that read can be up to 30 minutes old, so the
   window is up to 30 minutes, for a folder that has been unclaimed and unchanged for at least 72 hours.
@@ -2399,7 +2405,6 @@ the bullet says why and what covers it instead. **Scope** means something the jo
 - **Scope.** `exclude_paths` supports full physical storage paths only.
 - **Scope.** `exclude_database_folders` supports database-scoped immediate child folder names in `database.folder` format.
 - **Scope.** Table names or folder names alone are not supported because they can be ambiguous across databases.
-- **Scope.** The platform UI Job ID is not currently stored in the audit table because it is not exposed to the driver process as an environment variable. The runtime compute/application ID is stored as `runtime_compute_id`.
 - **Scope.** The job deletes whole untracked table folders, not individual orphan files inside active Iceberg table folders.
 - **Scope.** Candidate discovery is table-folder-level: the job only selects immediate child folders under the resolved scan root as cleanup candidates.
 - **Scope.** When a selected candidate folder is deleted, every object listed under that folder is deleted, including nested data and metadata objects.
