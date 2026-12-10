@@ -1,39 +1,12 @@
 # Cleanup Untracked Table Folders Job
 
-This job finds **whole table folders in object storage** that no table the job can see in the configured Spark/Iceberg catalog claims, and reports them.
+This job detects and optionally deletes **whole table folders in object storage** that are no longer claimed by the configured Spark/Iceberg catalog.
 
 It is intended for controlled cleanup scenarios where a table was dropped without purging its underlying storage folder, leaving behind unused object-storage data.
 
-> **0.1.7 reports only.** A run with `dry_run=false` or `delete_enabled=true` stops before it reads any
-> catalog or storage, and deletes nothing. See [Release 0.1.7: report only](#release-017-report-only).
-
----
-
-## Release 0.1.7: report only
-
-0.1.7 finds and reports folders. It does not delete them. The deletion code is still in the job, and the
-sections below describe it, but a run that asks for it is refused at startup:
-
-- `dry_run=false`, or `delete_enabled=true`, or both: the job logs one `ERROR` line, writes no audit row,
-  reads no catalog or storage, and exits with code `1`.
-- `dry_run=true` and `delete_enabled=false`: the job runs as a dry run.
-
-Why: a folder that no visible table claims can still be used by a table the job cannot see, or by a table
-registered while a deletion run is running. The job cannot prove that neither happened. See
-[What deletion mode can and cannot prove](#what-deletion-mode-can-and-cannot-prove) and
-[Races the job cannot close](#races-the-job-cannot-close).
-
-The report separates three things. Only the first two happen in 0.1.7:
-
-| Step | What it means | In 0.1.7 |
-|---|---|---|
-| Detection | The folder is under a cleanup root, and no table, database or exclusion the job can see claims it. | Reported. |
-| Confirmation | The folder also passed the [storage holds](#storage-holds), is older than the age limit, and earlier runs of the same job saw it unchanged for 72 hours. The report calls these folders due for deletion, or lists them under `UNTRACKED STORAGE FOLDERS`. | Reported. Not proof that nothing uses the folder. |
-| Deletion | The job checks each folder again and deletes it. | Not available. Nothing is deleted. |
-
-A confirmed folder is a folder to review, not a folder that is safe to delete. Before anyone removes one by
-hand, check that no catalog, data plane or tool uses it, and keep bucket versioning on so it can be
-restored.
+> **This job can permanently delete data.** By default it only reports (`dry_run=true`, `delete_enabled=false`).
+> It cannot guarantee that a folder it deletes is unused. Before you turn deletion on, read
+> [Before you enable deletion](#before-you-enable-deletion).
 
 ---
 
@@ -73,7 +46,7 @@ For each configured database, the job:
 3. Lists immediate child folders under each scan root.
 4. Excludes protected paths.
 5. Applies the candidate-count limit, then the age check.
-6. Reports candidates. In 0.1.7 it never deletes them; see [Release 0.1.7: report only](#release-017-report-only).
+6. Reports candidates in dry-run mode, or deletes them when deletion mode is explicitly enabled.
 7. Writes one audit row per configured database.
 
 The job separates discovery, candidate detection, deletion, and audit writing. This makes the destructive part easier to reason about: deletion only happens after catalog discovery, storage discovery, filtering, safety checks, and a [check of each folder right before it is deleted](#deletion-fence).
@@ -377,8 +350,9 @@ The job only examines immediate child folders of the cleanup root, so a folder n
 
 ### `dry_run`
 
-When `true`, the job detects and reports candidates but does not delete anything. In 0.1.7 it must be
-`true`.
+When `true`, the job detects and reports candidates but does not delete anything.
+
+Recommended first run:
 
 ```json
 "dry_run": true
@@ -387,10 +361,6 @@ When `true`, the job detects and reports candidates but does not delete anything
 ---
 
 ### `delete_enabled`
-
-In 0.1.7 it must be `false`. A run with `dry_run=false` or `delete_enabled=true` is refused at startup,
-reads nothing and deletes nothing. The rest of this section describes how the two flags work in a release
-that allows deletion.
 
 Deletion is allowed only when both deletion gates are explicitly set:
 
@@ -410,20 +380,18 @@ In other words, turning off dry-run is not enough to delete data. Deletion happe
 
 This may feel redundant at first, but it is a deliberate fail-safe for a job that can delete whole object-storage folders.
 
-| `dry_run` | `delete_enabled` | 0.1.7 | A release that allows deletion |
-|---:|---:|---|---|
-| `true` | `false` | Discovery only; no deletion | Discovery only; no deletion |
-| `true` | `true` | Refused at startup; exit code `1` | Discovery only; no deletion |
-| `false` | `false` | Refused at startup; exit code `1` | Fails safe before deletion |
-| `false` | `true` | Refused at startup; exit code `1` | Deletion is allowed after all safety checks pass |
+| `dry_run` | `delete_enabled` | Result |
+|---:|---:|---|
+| `true` | `false` | Discovery only; no deletion |
+| `true` | `true` | Discovery only; no deletion |
+| `false` | `false` | Fails safe before deletion |
+| `false` | `true` | Deletion is allowed after all safety checks pass |
 
 ---
 
 ### `max_candidate_folders_per_database`
 
 Maximum number of folders the job may delete in one database in one run. If more are due, it deletes none of them.
-In 0.1.7, which never deletes, the limit still applies to the report: a dry run with more due folders than the
-limit is `SKIPPED` with `too_many_candidate_folders` and lists them.
 
 ```json
 "max_candidate_folders_per_database": 10
@@ -513,7 +481,7 @@ database's tables, the report lists their folders as not matched to a visible ta
 
 ### `assume_complete_catalogs`
 
-Optional, new in 0.1.7. Default `[]`. In 0.1.7, which never deletes, it only changes which folders a dry run reports as held or as due. Names of catalogs in the job's Spark session that you state show
+Optional, new in 0.1.7. Default `[]`. Names of catalogs in the job's Spark session that you state show
 every table to the job.
 
 ```json
@@ -534,7 +502,7 @@ audit row names them in `diagnostic_details.assumed_complete_catalogs`.
 
 ### `delete_plain_output_folders`
 
-Optional, new in 0.1.7. Default `false`. In 0.1.7, which never deletes, it only changes which folders a dry run reports as held or as due. When `true`, a folder that holds only plain Spark output
+Optional, new in 0.1.7. Default `false`. When `true`, a folder that holds only plain Spark output
 (`part-NNNNN*`, `_SUCCESS`, `*.crc`, partition directories allowed) and no table metadata can be deleted.
 With the default, such a folder is kept as `data_only_unknown_provenance`. See
 [Storage holds](#storage-holds).
@@ -553,7 +521,7 @@ row has `diagnostic_details.delete_plain_output_folders=true`.
 
 ### `clean_roots_without_visible_tables`
 
-Optional, new in 0.1.7. Default `false`. In 0.1.7, which never deletes, it only changes which folders a dry run reports as held or as due. A database can have two cleanup roots, `<warehouse>/<database>.db`
+Optional, new in 0.1.7. Default `false`. A database can have two cleanup roots, `<warehouse>/<database>.db`
 and `<warehouse>/<database>` (see [Second cleanup root](#second-cleanup-root)). When one of them holds no
 visible table of the database, its folders are kept as `root_without_visible_table` by default. When this
 is `true`, they go through the same checks as the folders of the other root and can be deleted.
@@ -576,9 +544,6 @@ Each run logs a warning when this is on, and each audit row has
 
 The job has several independent fail-safe layers. These are intentionally redundant because the job can delete whole object-storage folders.
 
-- 0.1.7 refuses deletion mode at startup. The rest of this list describes the checks deletion mode makes in
-  a release that allows it. Dry runs make the same ownership checks, holds and confirmation, so their report
-  shows what deletion mode would keep.
 - Dry-run mode can report candidates without deleting anything.
 - Deletion requires both `dry_run=false` and `delete_enabled=true`; changing only one flag cannot delete data.
 - Only immediate child folders under the cleanup roots are considered.
@@ -611,7 +576,6 @@ The main safety principle is **fail closed**: if the job cannot prove that a fol
 
 | Layer | What it protects against |
 |---|---|
-| Deletion mode refused in 0.1.7 | Any deletion, whatever the configuration |
 | `dry_run=true` by default | Accidental deletion during first inspection |
 | `delete_enabled=true` required separately | Accidental deletion from changing only `dry_run` |
 | Immediate-child-folder scan only | Recursive scanning of arbitrary nested files |
@@ -639,8 +603,6 @@ The main safety principle is **fail closed**: if the job cannot prove that a fol
 ---
 
 ## What deletion mode can and cannot prove
-
-> Deletion mode is refused in 0.1.7. This section describes how it works in a release that allows it.
 
 Before a folder is deleted, the job checks it against what it can see. A folder is deleted only when
 none of these claims it:
@@ -864,8 +826,6 @@ This distinction matters when a single job scans multiple databases. Each config
 ---
 
 ## Deletion fence
-
-> Deletion mode is refused in 0.1.7. This section describes how it works in a release that allows it.
 
 In deletion mode, the job checks each candidate folder again right before it deletes it. The first
 ownership read can be minutes old by then, and storage can change while the job runs.
@@ -1496,7 +1456,7 @@ slow write delays the run but does not sit between a check and a delete.
 | `cutoff_time` | Calculated timestamp used to decide whether a folder is old enough to be considered. Null when no age check ran. |
 | `max_candidate_folders_per_database` | Configured limit on the folders due for deletion in one database. |
 | `unresolved_table_count` | Number of catalog tables in this database whose storage location could not be read during discovery. Reported whatever the row's `status_reason` is, so filter on `unresolved_table_count > 0` to find affected databases. It is `0` when the count is unknown: when discovery itself failed, or when the pre-delete recheck found new unresolved tables, in which case the number is in `error_message`. Both are `FAILED` rows, so check `FAILED` rows as well. |
-| `candidate_folder_count` | Number of folders confirmed as untracked and eligible for deletion. Reserved for confirmed deletion-eligible candidates, so it stays `0` when table storage ownership could not be fully verified. |
+| `candidate_folder_count` | Number of folders with no verified owner that passed the age check. Folders held by a storage check, such as `awaiting_confirmation`, are included, so a deletion run may delete fewer. It stays `0` when table storage ownership could not be fully verified. |
 | `potentially_untracked_folder_count` | Number of storage folders that matched no verified table location while at least one table's storage location was unresolved. These folders are reported for review only. They are not confirmed untracked and are never deletion candidates, which is why they are counted separately from `candidate_folder_count`. On a `too_many_folders_to_inspect` row this is the count that exceeded the inspection limit, before any age check. |
 | `candidate_object_count` | Number of objects found under candidate folders. |
 | `candidate_total_size_bytes` | Total size in bytes under candidate folders. |
@@ -1738,8 +1698,6 @@ stops with an error. See [Error messages and logs](#error-messages-and-logs).
 
 ## Partial deletion
 
-> Deletion mode is refused in 0.1.7. This section describes how it works in a release that allows it.
-
 Candidates are deleted one at a time. The job stops at the first folder it cannot delete and does
 not try the remaining candidates in that database.
 
@@ -1858,9 +1816,7 @@ The cleaning works on patterns, so it has limits:
 - Logs written by Spark and Hadoop themselves are not cleaned by this job.
 
 The job exits with code `1` when the run stops with an error, for example when an audit row could
-not be written. In 0.1.7 it also exits with `1`, with no audit row, when the configuration asks for
-deletion. The log then has one `ERROR` line that starts with `Deletion mode is not available in this
-release.` It exits with `0` otherwise. A database that fails gets its own `FAILED` row and the
+not be written. It exits with `0` otherwise. A database that fails gets its own `FAILED` row and the
 run goes on with the next database, so a `FAILED` row alone does not change the exit code.
 
 ---
@@ -2077,7 +2033,10 @@ If no table that stores files has a verified location, for example when the othe
 a `BLOCKED` row with `status_reason=unresolved_catalog_ownership`. On this row `storage_scan_location`
 is empty, `cutoff_time` is null, and the folder counts are `0` because no folder was listed.
 
-Other configured databases are unaffected and continue to be processed normally.
+Other configured databases still run, but the same table can block them too. It could own a folder
+anywhere, so every other database that still has a folder with no owner is `BLOCKED` with
+`status_reason=other_table_unresolved`. See
+[Tables of other databases and catalogs](#tables-of-other-databases-and-catalogs).
 
 ---
 
@@ -2185,16 +2144,46 @@ Before enabling deletion, verify that each candidate folder:
 - Is not protected by `exclude_database_folders`.
 - Is expected to be removed.
 - Is not an active table folder recreated at the same location.
+- Is not under `FOLDERS HELD BY STORAGE CHECKS` in the report. The `UNTRACKED STORAGE FOLDERS` list and the
+  `candidate_folders` column also show the folders that those checks keep.
 
 Then keep the job running in dry-run mode, on its usual schedule, for at least 72 hours. Those runs start
 the [confirmation over 72 hours](#confirmation-over-72-hours). Rows of 0.1.6 and earlier do not count. The
 row's `awaiting_confirmation_earliest_deletion` says when the first waiting folder can be deleted.
 
+### Before you enable deletion
+
+Deletion carries a risk that this job cannot remove. Its ownership checks compare a folder with what the
+job read from the catalogs. Another table can claim the folder after that read and before the files are
+deleted. The job does not see it, and that table loses its files. See
+[Races the job cannot close](#races-the-job-cannot-close).
+
+Reviewing the report by hand makes a wrong deletion less likely. It does not close this gap, because the
+review happens before the run and the gap is during the run. The 72-hour confirmation does not close it
+either.
+
+Turn deletion on only when all of these are true:
+
+- **Reviewed.** You reviewed the dry-run report of each database, and the data owners agree that each folder
+  listed for deletion can go.
+- **Visible.** The job's run-as user sees every table of every catalog in the job's Spark session. No nested
+  namespace holds tables there.
+- **Owned.** No catalog outside the session, other data plane or other engine stores tables under the cleanup
+  roots. No job reads files there by path. No table still uses files in an old folder, for example after
+  `SET LOCATION` or `add_files`.
+- **Quiet.** During the run, nobody creates, registers, renames or moves tables into these folders.
+- **Recoverable.** Bucket versioning is enabled, and you know how to restore a folder. Suspended is not
+  enough: objects written while versioning is suspended cannot be restored. See
+  [Versioned buckets](#versioned-buckets).
+- **Accepted.** The person responsible for the data accepts that a folder in use can still be deleted.
+
+If you cannot confirm one of these, stay in dry-run mode. Start with one database and a low
+`max_candidate_folders_per_database`. Leave `assume_complete_catalogs`, `delete_plain_output_folders` and
+`clean_roots_without_visible_tables` unset: each one turns off a check on your word alone.
+
 ### 3. Enable deletion explicitly
 
-> Deletion mode is refused in 0.1.7. This section describes how it works in a release that allows it.
-
-In 0.1.7, stop at step 2. Share the reviewed report with the folder owners instead.
+Only after [Before you enable deletion](#before-you-enable-deletion).
 
 ```json
 {
@@ -2219,9 +2208,6 @@ Before deleting each folder, the job checks it again. See [Deletion fence](#dele
 ## Recommended validation checklist
 
 Before enabling deletion mode, run the job in dry-run mode and validate the output. This checklist is intended for operator validation, not as a replacement for automated tests.
-
-In 0.1.7 only the dry-run rows apply. Every deletion-mode row ends with the run refused at startup and
-nothing deleted.
 
 | ID | Scenario | Expected result |
 |---|---|---|
@@ -2373,16 +2359,21 @@ Any old unreferenced files inside that active table folder should be handled by 
 Each bullet starts with its class. **Fixed** means closed in this version, with a test. **Fails closed**
 means the job keeps the folder or stops deleting, with a test. **Residual** means the job cannot close it;
 the bullet says why and what covers it instead. **Scope** means something the job does not try to do.
+**Not tested** means nobody has run it there. Read the **Residual** bullets before you enable deletion.
 
-The **Residual** bullets about deletion are the reason 0.1.7 reports only. They describe deletion mode in a
-release that allows it.
-
-- **Scope.** 0.1.7 does not delete. A run that asks for deletion is refused at startup. See
-  [Release 0.1.7: report only](#release-017-report-only).
-- **Residual.** The job cannot prove that a folder it reports is unused. A table the job cannot see, a
-  catalog outside its Spark session, or data read by path can still use it. Review every reported folder
-  before anyone removes it by hand.
-
+- **Residual.** Deletion is not guaranteed safe. Another table can claim a folder between the job's ownership
+  check and the physical delete. Manual review makes this less likely and does not prevent it. See
+  [Before you enable deletion](#before-you-enable-deletion).
+- **Fails closed.** One unresolved table, for example one whose metadata file is missing, can block every
+  configured database, not only its own. Nothing is deleted in a blocked database until the table is
+  readable again or its catalog entry is gone.
+- **Not tested.** IOMETE 3.19. The catalog calls this job makes were compared with the 3.19 source code, but
+  the job was not run on a 3.19 platform. Start there in dry-run mode, and check that the report names the
+  catalogs and tables you expect. Deletion itself was tested on an isolated test cluster only.
+- **Fails closed.** A platform that does not set `IOMETE_EXTERNAL_JOB_ID` in the driver gives the job no way to
+  match earlier runs, so every folder that passes the other checks is held as `confirmation_no_job_id` and
+  nothing is deleted. The 3.19.0 source code does not set it. The log line `Runtime identity env vars` shows
+  whether it is set.
 - **Residual.** A table registered at a candidate folder after the last ownership read is seen only if it is
   a table of this database with the folder's name. Since 0.1.7 that read can be up to 30 minutes old, so the
   window is up to 30 minutes, for a folder that has been unclaimed and unchanged for at least 72 hours.
@@ -2400,7 +2391,7 @@ release that allows it.
 - **Residual.** With `clean_roots_without_visible_tables` on, a table stored in such a root that the job cannot
   see looks dropped, and its folder can be deleted after the 72-hour confirmation. The job cannot check this.
 - **Fails closed.** Unity Catalog is not supported. While it is in the job's Spark session, every database with
-  a folder to check is `BLOCKED`, and its folders are held as `live_tables_incomplete`. See
+  a folder to check is `BLOCKED`, and nothing is deleted. See
   [Tables of other databases and catalogs](#tables-of-other-databases-and-catalogs).
 - **Restarts confirmation.** Rows of 0.1.6 and earlier have no fingerprints, so the 72 hours start with the
   first 0.1.7 run that inspects a folder.
@@ -2414,7 +2405,6 @@ release that allows it.
 - **Scope.** `exclude_paths` supports full physical storage paths only.
 - **Scope.** `exclude_database_folders` supports database-scoped immediate child folder names in `database.folder` format.
 - **Scope.** Table names or folder names alone are not supported because they can be ambiguous across databases.
-- **Scope.** The platform UI Job ID is not currently stored in the audit table because it is not exposed to the driver process as an environment variable. The runtime compute/application ID is stored as `runtime_compute_id`.
 - **Scope.** The job deletes whole untracked table folders, not individual orphan files inside active Iceberg table folders.
 - **Scope.** Candidate discovery is table-folder-level: the job only selects immediate child folders under the resolved scan root as cleanup candidates.
 - **Scope.** When a selected candidate folder is deleted, every object listed under that folder is deleted, including nested data and metadata objects.
