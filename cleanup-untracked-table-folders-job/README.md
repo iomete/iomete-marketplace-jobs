@@ -1904,8 +1904,9 @@ database, and the dry run still reads every catalog and reports every other hold
 
 Each of these tables' location and write paths is protected when it is, holds, or sits inside a folder
 of the cleanup root. If one of these tables is unresolved, its files could be in any folder, so the
-database is `BLOCKED` with `status_reason=other_table_unresolved` and the log names the table. If the
-databases or tables of one of these catalogs cannot be read, the database is `BLOCKED` with
+database is `BLOCKED` with `status_reason=other_table_unresolved`. The log gives the table's database and
+a label such as `table-7`, not its name. If the databases or tables of one of these catalogs cannot be
+read, the database is `BLOCKED` with
 `status_reason=other_database_storage_unknown`. The same happens for an IOMETE-managed REST catalog with
 no `warehouse`: it stores each database under `<warehouse>/<database>`, and that folder is unknown.
 
@@ -2004,15 +2005,14 @@ It is used only when it is inside the scan root, so it can leave out at most one
 It is not a verified location: it never selects the scan root and never makes a folder deletable,
 and the database stays `BLOCKED` even when no unmatched folder remains.
 
-A table whose metadata file is missing is handled the same way when the catalog error names that file.
-For a missing `<folder>/metadata/<file>.metadata.json`, the job keeps `<folder>` as the table's known
-folder. This is evidence only. The table may keep metadata or data elsewhere, so the folder is never
-treated as its verified location. Any other error leaves the table with no known folder.
+A table of a REST catalog whose metadata file is missing has no known folder, because the job cannot read
+its location. Its own folder can then be listed as potentially untracked. It is not deleted, because the
+database is `BLOCKED`.
 
-The log report lists each unresolved table with the reason it could not be resolved and, when there is
-one, its known folder.
+The log report lists each unresolved table by a label, not its name, with the reason it could not be
+resolved and, when there is one, its known folder.
 
-A known folder is not enough to unblock the database. It shows where the table's metadata was, not that
+A known folder is not enough to unblock the database. It shows where the catalog places the table, not that
 the table uses nothing else: its data files, older metadata or write paths can be in other folders. Only a
 table the job can read shows all of that. To clear the block, make the table readable again, for example by
 restoring its metadata file, or drop it from the catalog. When `DROP TABLE` fails because the metadata file
