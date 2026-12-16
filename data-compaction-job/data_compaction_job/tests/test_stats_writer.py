@@ -3,6 +3,7 @@
 import json
 import logging
 import socket
+import struct
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -30,10 +31,14 @@ class EventStream:
 
     def __init__(self, status=200):
         self.status = status
+        # "close" or "reset": read the request, then drop the connection without answering.
+        self.drop = None
         self.requests = []
         stream = self
 
         class Handler(BaseHTTPRequestHandler):
+            reset = False
+
             def do_POST(self):
                 body = self.rfile.read(int(self.headers["Content-Length"]))
                 stream.requests.append({
@@ -42,9 +47,20 @@ class EventStream:
                     "content_type": self.headers["Content-Type"],
                     "body": json.loads(body),
                 })
+                if stream.drop:
+                    self.reset = stream.drop == "reset"
+                    self.close_connection = True
+                    return
                 self.send_response(stream.status)
                 self.send_header("Content-Length", "0")
                 self.end_headers()
+
+            def finish(self):
+                super().finish()
+                if self.reset:
+                    # Closed with no linger time before the server shuts it down, so the client gets a reset.
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.connection.close()
 
             def log_message(self, *args):
                 pass
@@ -210,7 +226,7 @@ class TestFallback:
         assert len(fallback_warnings(caplog)) == 1
 
     def test_an_unreachable_event_stream_writes_through_spark_sql(self, caplog):
-        # A bound port nobody listens on: connection refused, and no other process can take it meanwhile.
+        # A bound port nobody listens on: refused (on macOS, a connect timeout), and no other process can take it.
         with socket.socket() as closed_port:
             closed_port.bind(("127.0.0.1", 0))
             spark = spark_with(f"http://127.0.0.1:{closed_port.getsockname()[1]}/internal/ingest")
@@ -222,6 +238,23 @@ class TestFallback:
 
         self.assert_written_through_spark_sql(spark)
         assert len(fallback_warnings(caplog)) == 1
+
+    @pytest.mark.parametrize("drop", ["close", "reset"])
+    def test_a_connection_dropped_after_the_request_is_a_passing_failure(self, drop):
+        with EventStream() as stream:
+            spark = spark_with(stream.internal_url)
+            init_emitter(spark, batch_size=1)
+            writer = stats_emitter._stats_batcher.writer
+            stream.drop = drop
+            add_metric(stats_emitter._stats_batcher, query="dropped")
+            stream.drop = None
+            add_metric(stats_emitter._stats_batcher, query="answered")
+            close_emitter(spark)
+
+        # The dropped batch went through Spark SQL; the next one still went to the event stream.
+        assert [r["body"][0]["query"] for r in stream.requests] == ["dropped", "answered"]
+        assert writer.event_stream is not None
+        assert [c.args[0][0]["query"] for c in spark.createDataFrame.call_args_list] == ["dropped"]
 
     def test_no_configured_url_writes_through_spark_sql(self, caplog):
         spark = spark_with(None)
@@ -235,7 +268,7 @@ class TestFallback:
         assert len(fallback_warnings(caplog)) == 1
 
     def test_a_passing_failure_falls_back_for_that_batch_only(self):
-        with EventStream(status=503) as stream:
+        with EventStream(status=500) as stream:
             spark = spark_with(stream.internal_url)
             init_emitter(spark, batch_size=1)
             add_metric(stats_emitter._stats_batcher)
@@ -264,7 +297,7 @@ class TestFallback:
         spark.createDataFrame.return_value.write.mode.return_value.insertInto.assert_called_once_with(METRICS_TABLE)
 
     def test_repeated_passing_failures_stop_using_the_event_stream(self, caplog):
-        with EventStream(status=503) as stream:
+        with EventStream(status=500) as stream:
             spark = spark_with(stream.internal_url)
             init_emitter(spark, batch_size=1)
             with caplog.at_level(logging.WARNING):
@@ -277,7 +310,7 @@ class TestFallback:
         assert len(lasting_fallback_warnings(caplog)) == 1
 
     def test_a_lasting_failure_after_a_passing_one_is_still_a_warning(self, caplog):
-        with EventStream(status=503) as stream:
+        with EventStream(status=500) as stream:
             spark = spark_with(stream.internal_url)
             init_emitter(spark, batch_size=1)
             with caplog.at_level(logging.WARNING):
@@ -353,6 +386,39 @@ class TestEventStreamWriter:
         assert writer.event_stream is not None
         writer.fallback.write.assert_called_once()
 
+    def test_a_connect_timeout_stops_using_the_event_stream(self):
+        session = MagicMock()
+        session.post.side_effect = requests.exceptions.ConnectTimeout("no connection")
+        writer = StatsWriter(MagicMock(), EventStreamWriter("http://x/compute/ingest", session),
+                             fallback=MagicMock(spec=SparkSqlWriter))
+
+        assert writer.write(METRICS_TABLE, [{"start_time": START}]) == 1
+        assert writer.event_stream is None
+
+    def test_an_overloaded_event_stream_is_asked_again_after_a_short_wait(self):
+        session = MagicMock()
+        session.post.side_effect = [MagicMock(status_code=503, text="Server overloaded"),
+                                    MagicMock(status_code=503, text="Server overloaded"),
+                                    MagicMock(status_code=200)]
+        sleeps = []
+        writer = StatsWriter(MagicMock(), EventStreamWriter("http://x/compute/ingest", session, sleep=sleeps.append),
+                             fallback=MagicMock(spec=SparkSqlWriter))
+
+        assert writer.write(METRICS_TABLE, [{"start_time": START}]) == 1
+        assert sleeps == [2, 4]
+        writer.fallback.write.assert_not_called()
+
+    def test_an_event_stream_that_stays_overloaded_falls_back_for_that_batch(self):
+        session = MagicMock()
+        session.post.return_value = MagicMock(status_code=503, text="Server overloaded")
+        writer = StatsWriter(MagicMock(), EventStreamWriter("http://x/compute/ingest", session, sleep=lambda _: None),
+                             fallback=MagicMock(spec=SparkSqlWriter))
+
+        assert writer.write(METRICS_TABLE, [{"start_time": START}]) == 1
+        assert session.post.call_count == stats_emitter.MAX_ATTEMPTS
+        writer.fallback.write.assert_called_once()
+        assert writer.event_stream is not None
+
     def test_a_401_stops_using_the_event_stream(self):
         session = MagicMock()
         session.post.return_value = MagicMock(status_code=401, text="no")
@@ -398,7 +464,7 @@ class TestRequestSize:
     def test_only_the_rows_not_sent_go_through_spark_sql(self, monkeypatch):
         monkeypatch.setattr(stats_emitter, "MAX_REQUEST_BYTES", 1000)
         session = MagicMock()
-        session.post.side_effect = [MagicMock(status_code=200), MagicMock(status_code=503, text="busy")]
+        session.post.side_effect = [MagicMock(status_code=200), MagicMock(status_code=500, text="failed")]
         fallback = MagicMock(spec=SparkSqlWriter)
         writer = StatsWriter(MagicMock(), EventStreamWriter("http://x/compute/ingest", session), fallback=fallback)
         rows = [{"query": f"q{i}-" + "x" * 300} for i in range(4)]
@@ -411,7 +477,7 @@ class TestRequestSize:
     def test_rows_already_sent_are_not_kept_when_the_fallback_fails(self, monkeypatch):
         monkeypatch.setattr(stats_emitter, "MAX_REQUEST_BYTES", 1000)
         session = MagicMock()
-        session.post.side_effect = [MagicMock(status_code=200), MagicMock(status_code=503, text="busy")]
+        session.post.side_effect = [MagicMock(status_code=200), MagicMock(status_code=500, text="failed")]
         fallback = MagicMock(spec=SparkSqlWriter)
         fallback.write.side_effect = Exception("access denied")
         writer = StatsWriter(MagicMock(), EventStreamWriter("http://x/compute/ingest", session), fallback=fallback)

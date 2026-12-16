@@ -7,6 +7,7 @@ from threading import Lock
 from typing import List, Dict, Any, Optional
 
 import requests
+import urllib3
 from pyspark.sql import SparkSession
 from pyspark.sql.types import StructType, StructField, StringType, TimestampType, MapType
 
@@ -28,6 +29,11 @@ INGEST_TIMEOUT_SECONDS = (5, 30)
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
 # Passing failures in a row after which the event stream is not asked again in this run.
 MAX_CONSECUTIVE_FAILURES = 3
+# The event stream answers 503 when it is overloaded: asked up to three times, 2 s and then 4 s apart, as the
+# cleanup job does.
+OVERLOADED_STATUS = 503
+MAX_ATTEMPTS = 3
+OVERLOADED_RETRY_DELAY_SECONDS = 2
 
 # The platform has no /compute/ingest or does not let this job write: every later request would fail alike.
 UNAVAILABLE_STATUSES = {401, 403, 404, 405}
@@ -115,12 +121,35 @@ def _request_bodies(events: List[Dict[str, Any]]):
         yield b"[" + b",".join(parts) + b"]", len(parts)
 
 
+def _never_connected(error: BaseException) -> bool:
+    """Whether the connection never opened: refused, unknown host or a connect timeout.
+
+    requests raises ConnectionError after the request went out too, for a reset or a close without an answer.
+    Then the event stream may have taken the rows, and the next request may well work.
+    """
+    pending: List[BaseException] = [error]
+    seen = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, (requests.exceptions.ConnectTimeout, urllib3.exceptions.NewConnectionError,
+                                urllib3.exceptions.ConnectTimeoutError)):
+            return True
+        # requests wraps urllib3's MaxRetryError, whose reason is the error that ended the connect.
+        linked = [current.__cause__, current.__context__, getattr(current, "reason", None), *current.args]
+        pending.extend(e for e in linked if isinstance(e, BaseException))
+    return False
+
+
 class EventStreamWriter:
     """Writes rows to the system tables through the event stream, which does not go through Ranger."""
 
-    def __init__(self, url: str, session: Optional[requests.Session] = None):
+    def __init__(self, url: str, session: Optional[requests.Session] = None, sleep=time.sleep):
         self.url = url
         self.session = session or requests.Session()
+        self.sleep = sleep
 
     def write(self, table: str, rows: List[Dict[str, Any]]):
         """Sends the rows in order, in as many requests as the size limit needs. Raises EventStreamError."""
@@ -134,22 +163,31 @@ class EventStreamWriter:
             sent += count
 
     def _post(self, table: str, body: bytes):
+        for attempt in range(1, MAX_ATTEMPTS + 1):
+            response = self._send(table, body)
+            if 200 <= response.status_code < 300:
+                return
+            if response.status_code == OVERLOADED_STATUS and attempt < MAX_ATTEMPTS:
+                self.sleep(OVERLOADED_RETRY_DELAY_SECONDS * attempt)
+                continue
+            raise EventStreamError(f"{self.url} answered {response.status_code}: {response.text[:200]}",
+                                   lasting=response.status_code in UNAVAILABLE_STATUSES)
+
+    def _send(self, table: str, body: bytes) -> requests.Response:
         try:
-            response = self.session.post(
+            return self.session.post(
                 self.url,
                 data=body,
                 headers={"table": table, "Content-Type": "application/json"},
                 timeout=INGEST_TIMEOUT_SECONDS,
             )
-        except (requests.ConnectionError, requests.exceptions.InvalidURL,
-                requests.exceptions.MissingSchema, requests.exceptions.InvalidSchema) as e:
-            raise EventStreamError(f"cannot reach {self.url}: {e}", lasting=True) from e
+        except (requests.exceptions.InvalidURL, requests.exceptions.MissingSchema,
+                requests.exceptions.InvalidSchema) as e:
+            raise EventStreamError(f"cannot post to {self.url}: {e}", lasting=True) from e
         except requests.RequestException as e:
-            raise EventStreamError(f"request to {self.url} failed: {e}") from e
-
-        if not 200 <= response.status_code < 300:
-            raise EventStreamError(f"{self.url} answered {response.status_code}: {response.text[:200]}",
-                                   lasting=response.status_code in UNAVAILABLE_STATUSES)
+            if _never_connected(e):
+                raise EventStreamError(f"cannot connect to {self.url}: {e}", lasting=True) from e
+            raise EventStreamError(f"no answer from {self.url}: {e}") from e
 
 
 class SparkSqlWriter:
