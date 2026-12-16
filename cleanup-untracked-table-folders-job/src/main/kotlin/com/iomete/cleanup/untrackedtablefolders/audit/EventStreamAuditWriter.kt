@@ -6,8 +6,10 @@ import com.iomete.cleanup.untrackedtablefolders.spark.SparkSessionProvider
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
 import java.io.IOException
+import java.net.ConnectException
 import java.net.URI
 import java.net.http.HttpClient
+import java.net.http.HttpConnectTimeoutException
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
 import java.time.Duration
@@ -20,7 +22,7 @@ sealed interface EventStreamWrite {
     /** This platform cannot take the row through the event stream, so it is written with Spark SQL instead. */
     data class Unavailable(val reason: String) : EventStreamWrite
 
-    /** The event stream answered, and refused the row. The row is not written. */
+    /** The event stream refused the row, or gave no answer after the request went out. It is not written another way. */
     data class Refused(val reason: String) : EventStreamWrite
 }
 
@@ -54,14 +56,23 @@ class EventStreamAuditWriter {
         return runCatching { computeIngestUrl(configured) }
     }
 
-    fun write(record: CleanupAuditRecord): EventStreamWrite {
+    fun write(record: CleanupAuditRecord): EventStreamWrite = post(body(record))
+
+    /**
+     * Whether the event stream would take this table's rows, asked without writing one. An empty array goes through
+     * the same caller, table and schema checks as a row (`/compute/ingest` answers 403 for a table not open to
+     * compute and 404 for one that does not exist) and stores nothing.
+     */
+    fun probe(): EventStreamWrite = post(EMPTY_BATCH)
+
+    private fun post(body: ByteArray): EventStreamWrite {
         val url = ingestUrl().getOrElse { return EventStreamWrite.Unavailable(SafeText.errorMessage(it)) }
         val request =
             HttpRequest.newBuilder(url)
                 .timeout(requestTimeout)
                 .header("Content-Type", "application/json")
                 .header(TABLE_HEADER, CleanupAuditTableService.AUDIT_TABLE_NAME)
-                .POST(HttpRequest.BodyPublishers.ofByteArray(body(record)))
+                .POST(HttpRequest.BodyPublishers.ofByteArray(body))
                 .build()
 
         var attempt = 1
@@ -70,9 +81,14 @@ class EventStreamAuditWriter {
                 try {
                     httpClient.send(request, HttpResponse.BodyHandlers.ofString())
                 } catch (error: IOException) {
-                    // A timeout is an IOException too. The row may still have been taken; a second copy through Spark
-                    // SQL only means one more row, and a doubled intent row reads as not recorded, which blocks.
-                    return EventStreamWrite.Unavailable("could not post to $url: ${SafeText.errorMessage(error)}")
+                    // Only a connection that never opened says the event stream is not there. After the request went
+                    // out, a timeout or reset may follow a row the event stream took, and writing it again with Spark
+                    // SQL would store it twice and move the rest of the run onto a path that the lock denies.
+                    return if (neverConnected(error)) {
+                        EventStreamWrite.Unavailable("could not connect to $url: ${SafeText.errorMessage(error)}")
+                    } else {
+                        EventStreamWrite.Refused("no answer from $url: ${SafeText.errorMessage(error)}")
+                    }
                 }
             val status = response.statusCode()
             when {
@@ -87,6 +103,9 @@ class EventStreamAuditWriter {
             }
         }
     }
+
+    private fun neverConnected(error: IOException): Boolean =
+        generateSequence<Throwable>(error) { it.cause }.take(5).any { it is ConnectException || it is HttpConnectTimeoutException }
 
     internal fun body(record: CleanupAuditRecord): ByteArray =
         // Written to a String first, so a lone surrogate becomes '?' in UTF-8, as Spark stores it, instead of failing.
@@ -104,6 +123,7 @@ class EventStreamAuditWriter {
         private const val HTTP_OVERLOADED = 503
         private const val MAX_ATTEMPTS = 3
         private const val MAX_BODY_IN_MESSAGE = 500
+        private val EMPTY_BATCH = "[]".toByteArray(Charsets.UTF_8)
 
         // 404: no /compute/ingest (event stream before rust-monorepo#478, or a gateway without the route), or no
         // table yet. 403: the table is not open to compute. 401: the event stream does not accept this caller, as on

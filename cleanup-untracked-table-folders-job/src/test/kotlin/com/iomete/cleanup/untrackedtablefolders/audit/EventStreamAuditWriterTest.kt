@@ -26,6 +26,10 @@ class FakeEventStream : AutoCloseable {
 
     val requests = CopyOnWriteArrayList<Request>()
     private val statuses = ArrayDeque<Int>()
+
+    /** How long each answer is held back. */
+    @Volatile
+    var delay: Duration = Duration.ZERO
     private val server: HttpServer = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
 
     init {
@@ -40,6 +44,7 @@ class FakeEventStream : AutoCloseable {
                     protocol = exchange.protocol,
                     upgrade = exchange.requestHeaders.getFirst("Upgrade"),
                 )
+            if (!delay.isZero) Thread.sleep(delay.toMillis())
             val status = synchronized(statuses) { statuses.removeFirstOrNull() } ?: 200
             val body = (if (status == 200) """{"code":"OK"}""" else """{"code":"ERR","message":"status $status"}""").toByteArray()
             exchange.sendResponseHeaders(status, body.size.toLong())
@@ -73,6 +78,7 @@ fun sampleAuditRecord(
     cutoffTime: Instant? = Instant.parse("2026-05-18T10:15:30.123456Z"),
     candidateFingerprints: Map<String, String>? = mapOf("s3a://bucket/db/a" to "fp-a"),
     databaseName: String = "sales",
+    status: String = "SUCCESS",
 ): CleanupAuditRecord =
     CleanupAuditRecord(
         runId = "run-1",
@@ -92,7 +98,7 @@ fun sampleAuditRecord(
         cutoffTime = cutoffTime,
         maxCandidateFoldersPerDatabase = 1000,
         excludedPaths = listOf("s3a://bucket/keep"),
-        status = "SUCCESS",
+        status = status,
         statusReason = null,
         errorMessage = "can't \"quote\" \\ \$x",
         discoveredDatabaseLocation = "s3a://bucket/db",
@@ -205,6 +211,24 @@ class EventStreamAuditWriterTest {
         eventStream.close()
 
         assertInstanceOf(EventStreamWrite.Unavailable::class.java, writer(closedPort).write(sampleAuditRecord()))
+    }
+
+    @Test
+    fun `a request that times out after it went out is refused, not written another way`() {
+        eventStream.delay = Duration.ofSeconds(2)
+        val writer = writer().also { it.requestTimeout = Duration.ofMillis(200) }
+
+        assertInstanceOf(EventStreamWrite.Refused::class.java, writer.write(sampleAuditRecord()))
+    }
+
+    @Test
+    fun `the probe posts an empty batch to the audit table and reads the answer like a row's`() {
+        assertEquals(EventStreamWrite.Written, writer().probe())
+        eventStream.answer(404)
+        assertInstanceOf(EventStreamWrite.Unavailable::class.java, writer().probe())
+
+        assertEquals(listOf("[]", "[]"), eventStream.requests.map { it.body })
+        assertTrue(eventStream.requests.all { it.path == "/compute/ingest" && it.table == CleanupAuditTableService.AUDIT_TABLE_NAME })
     }
 
     @Test

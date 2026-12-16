@@ -57,11 +57,12 @@ class CleanupAuditTableServiceWriteTest {
     fun `on the happy path rows go to the event stream and no SQL creates or alters the table`() {
         val service = service(spark())
 
-        service.logAuditDestination()
+        service.prepareAuditDestination()
         service.writeAuditRecord(sampleAuditRecord())
         service.writeAuditRecord(sampleAuditRecord(databaseName = "other"))
 
-        assertEquals(2, eventStream.requests.size)
+        assertEquals(listOf("[]"), eventStream.requests.take(1).map { it.body })
+        assertEquals(3, eventStream.requests.size)
         assertTrue(sqlStatements.none { it.contains("CREATE", ignoreCase = true) || it.contains("ALTER", ignoreCase = true) }, sqlStatements.toString())
         assertTrue(sqlStatements.isEmpty(), sqlStatements.toString())
     }
@@ -132,7 +133,7 @@ class CleanupAuditTableServiceWriteTest {
     fun `an intent row the event stream took is read again until it shows`() {
         val spark = spark(intentCounts = listOf(0L, 0L, 1L))
         val service = service(spark)
-        service.writeAuditRecord(sampleAuditRecord())
+        service.writeAuditRecord(sampleAuditRecord(status = AUDIT_STATUS_INTENT))
 
         assertTrue(service.intentRecorded("run-1", "job-1", "spark_catalog", "sales"))
 
@@ -146,7 +147,7 @@ class CleanupAuditTableServiceWriteTest {
         var now = 0L
         service.nanoTime = { now }
         service.sleeper = { now += it.toNanos() }
-        service.writeAuditRecord(sampleAuditRecord())
+        service.writeAuditRecord(sampleAuditRecord(status = AUDIT_STATUS_INTENT))
 
         assertFalse(service.intentRecorded("run-1", "job-1", "spark_catalog", "sales"))
 
@@ -158,7 +159,7 @@ class CleanupAuditTableServiceWriteTest {
         eventStream.answer(404)
         val spark = spark(intentCounts = listOf(0L, 1L))
         val service = service(spark)
-        service.writeAuditRecord(sampleAuditRecord())
+        service.writeAuditRecord(sampleAuditRecord(status = AUDIT_STATUS_INTENT))
 
         assertFalse(service.intentRecorded("run-1", "job-1", "spark_catalog", "sales"))
     }
@@ -169,9 +170,9 @@ class CleanupAuditTableServiceWriteTest {
         val service = service(spark)
         var slept = Duration.ZERO
         service.sleeper = { slept += it }
-        service.writeAuditRecord(sampleAuditRecord())
+        service.writeAuditRecord(sampleAuditRecord(status = AUDIT_STATUS_INTENT))
         eventStream.answer(400)
-        assertThrows(IllegalStateException::class.java) { service.writeAuditRecord(sampleAuditRecord(databaseName = "other")) }
+        assertThrows(IllegalStateException::class.java) { service.writeAuditRecord(sampleAuditRecord(databaseName = "other", status = AUDIT_STATUS_INTENT)) }
 
         assertFalse(service.intentRecorded("run-1", "job-1", "spark_catalog", "other"))
 
@@ -181,8 +182,61 @@ class CleanupAuditTableServiceWriteTest {
     @Test
     fun `an intent row stored twice still reads as recorded`() {
         val service = service(spark(intentCounts = listOf(2L)))
-        service.writeAuditRecord(sampleAuditRecord())
+        service.writeAuditRecord(sampleAuditRecord(status = AUDIT_STATUS_INTENT))
 
         assertTrue(service.intentRecorded("run-1", "job-1", "spark_catalog", "sales"))
+    }
+
+    @Test
+    fun `only the intent row of the same run and database is waited for`() {
+        val service = service(spark(intentCounts = listOf(0L)))
+        var slept = Duration.ZERO
+        service.sleeper = { slept += it }
+        service.writeAuditRecord(sampleAuditRecord(status = AUDIT_STATUS_INTENT))
+        service.writeAuditRecord(sampleAuditRecord(databaseName = "other"))
+
+        assertFalse(service.intentRecorded("run-1", "job-1", "spark_catalog", "other"))
+        assertEquals(Duration.ZERO, slept)
+    }
+
+    @Test
+    fun `an unavailable event stream at the start prepares the table before any database is read`() {
+        listOf(404, 403, 401).forEach { status ->
+            sqlStatements.clear()
+            eventStream.requests.clear()
+            eventStream.answer(status)
+            capturingLogs { logs ->
+                val service = service(spark())
+
+                service.prepareAuditDestination()
+                assertTrue(sqlStatements.single().startsWith("CREATE TABLE IF NOT EXISTS"), "HTTP $status")
+
+                service.writeAuditRecord(sampleAuditRecord())
+                assertEquals(1, logs.fallbackWarnings().size, "HTTP $status")
+            }
+            assertEquals(listOf("[]"), eventStream.requests.map { it.body }, "HTTP $status")
+            assertEquals(1, sqlStatements.count { it.startsWith("CREATE TABLE") }, "HTTP $status")
+            assertEquals(1, sqlStatements.count { it.startsWith("INSERT INTO") }, "HTTP $status")
+        }
+    }
+
+    @Test
+    fun `a failure to prepare the table at the start stops the run`() {
+        val spark = spark(ingestUrl = null)
+        every { spark.sql(match { it.startsWith("CREATE TABLE") }) } throws IllegalStateException("denied")
+
+        assertThrows(IllegalStateException::class.java) { service(spark).prepareAuditDestination() }
+    }
+
+    @Test
+    fun `a refused check at the start keeps posting rows to the event stream`() {
+        eventStream.answer(500)
+        val service = service(spark())
+
+        service.prepareAuditDestination()
+        service.writeAuditRecord(sampleAuditRecord())
+
+        assertEquals(2, eventStream.requests.size)
+        assertTrue(sqlStatements.isEmpty())
     }
 }

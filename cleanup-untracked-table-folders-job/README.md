@@ -1416,11 +1416,16 @@ user, so the job keeps recording runs once users are denied `iomete_system_db`.
   A row is not readable right after it is written.
 - The job no longer runs `CREATE TABLE` or `ALTER TABLE` when the event stream takes its rows.
 
-**Older platforms.** If the event stream cannot take the row (no URL set, no connection, or HTTP 401, 403,
-404 or 405), the job logs one warning and writes this row and every later row of the run with Spark SQL as
-before: it creates the table if it is missing, adds missing columns, and runs an `INSERT`. Any other answer
-from the event stream (for example 400 or 500, or 503 three times) is an audit write failure, see
-[Audit write failures](#audit-write-failures). This fallback is removed once users are denied the system database.
+**Older platforms.** Before it reads any database, the job asks the event stream whether it would take
+this table's rows, by posting an empty batch (`[]`), which stores nothing. If the event stream cannot take
+them (no URL set, no connection, or HTTP 401, 403, 404 or 405), the job logs one warning and works as
+before for the whole run: it creates the table if it is missing and adds missing columns right away, so the
+history reads find it, and writes every row with an `INSERT`. If that preparation fails, the run stops
+before anything is scanned. The same switch happens if a later row gets one of those answers. Any other
+answer (for example 400 or 500, or 503 three times), and a timeout or reset after the request went out, is
+an audit write failure, see [Audit write failures](#audit-write-failures); the row is not written a second
+way, since the event stream may have taken it. This fallback is removed once users are denied the system
+database.
 
 **Deletion intent rows.** In deletion mode the job writes an intent row before the first delete of a
 database and reads it back (see [Deletion intent](#deletion-intent)). A row the event stream took
@@ -1782,8 +1787,9 @@ Later databases in the same run continue, as long as this audit row was written.
 
 ## Audit write failures
 
-The job does not check the audit table before it starts. The platform creates it, and on an older
-platform the Spark SQL fallback creates it with the first row (see [Where audit rows go](#where-audit-rows-go)).
+The platform creates the audit table. Before any database is processed, the job checks that the event
+stream would take its rows. If it would not, the job creates or prepares the table with Spark SQL, and if
+that fails, the job fails before scanning or deleting anything (see [Where audit rows go](#where-audit-rows-go)).
 
 If an audit row cannot be written during the run, the job no longer has a reliable record of what
 it did. From that point on:

@@ -7,6 +7,7 @@ import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
 import java.sql.Timestamp
 import java.time.Duration
+import java.util.concurrent.ConcurrentHashMap
 import java.time.Instant
 import org.apache.spark.sql.Column
 import org.apache.spark.sql.Row
@@ -31,21 +32,39 @@ class CleanupAuditTableService {
     @Volatile
     private var sqlFallbackReason: String? = null
     private var legacyTablePrepared = false
-    // Whether the last row, the intent row when intentRecorded runs, was taken by the event stream.
-    @Volatile
-    private var lastWriteThroughEventStream = false
+    // The intent rows the event stream took, by run, catalog and database, as written. Only those are waited for.
+    private val eventStreamIntents: MutableSet<List<String>> = ConcurrentHashMap.newKeySet()
 
     internal var intentWait: Duration = INTENT_WAIT
     internal var intentPollInterval: Duration = INTENT_POLL_INTERVAL
     internal var sleeper: (Duration) -> Unit = { Thread.sleep(it.toMillis()) }
     internal var nanoTime: () -> Long = System::nanoTime
 
-    /** Logs where this run's audit rows go. Nothing is created: the platform creates the audit table. */
-    fun logAuditDestination() {
-        eventStreamAuditWriter.ingestUrl().fold(
-            onSuccess = { logger.info("Cleanup audit rows go to $AUDIT_TABLE_NAME through the event stream at $it") },
-            onFailure = { logger.info("Cleanup audit rows go to $AUDIT_TABLE_NAME, with no event stream: ${SafeText.errorMessage(it)}") },
-        )
+    /**
+     * Decides, before any database is read, where this run's audit rows go. The event stream is asked without writing
+     * a row. If it cannot take them, the run uses Spark SQL as before PLA-2372: the table is created if missing and
+     * brought to the current columns now, so the history reads that come before the first row can read it. A failure
+     * to do that stops the run before anything is scanned, as it did before.
+     */
+    @Synchronized
+    fun prepareAuditDestination() {
+        when (val probe = eventStreamAuditWriter.probe()) {
+            EventStreamWrite.Written ->
+                logger.info("Cleanup audit rows go to $AUDIT_TABLE_NAME through the event stream at ${eventStreamAuditWriter.ingestUrl().getOrNull()}")
+            is EventStreamWrite.Unavailable -> {
+                fallBackToSql(probe.reason)
+                prepareLegacyTable(sparkSessionProvider.getOrCreate())
+            }
+            // The event stream is there but did not take the check. Rows are still posted to it; one it refuses is an
+            // audit write failure, which stops deletion.
+            is EventStreamWrite.Refused ->
+                logger.warn("The event stream did not accept the check before the run; cleanup audit rows are still posted to it: ${probe.reason}")
+        }
+    }
+
+    private fun fallBackToSql(reason: String) {
+        sqlFallbackReason = reason
+        logger.warn("The event stream cannot take cleanup audit rows on this platform, so this run writes them to $AUDIT_TABLE_NAME with Spark SQL: $reason")
     }
 
     /**
@@ -59,21 +78,13 @@ class CleanupAuditTableService {
         logger.info(
             "Writing cleanup audit record for runId=${record.runId}, catalog=${record.catalogName}, database=${record.databaseName}, status=${record.status}"
         )
-        // Cleared first, so a write that throws is not waited for.
-        lastWriteThroughEventStream = false
         if (sqlFallbackReason == null) {
             when (val result = eventStreamAuditWriter.write(record)) {
                 EventStreamWrite.Written -> {
-                    lastWriteThroughEventStream = true
+                    if (record.status == AUDIT_STATUS_INTENT) eventStreamIntents += intentKey(record.runId, record.catalogName, record.databaseName)
                     return
                 }
-                is EventStreamWrite.Unavailable -> {
-                    sqlFallbackReason = result.reason
-                    logger.warn(
-                        "The event stream cannot take cleanup audit rows on this platform, so this run writes them to " +
-                            "$AUDIT_TABLE_NAME with Spark SQL: ${result.reason}"
-                    )
-                }
+                is EventStreamWrite.Unavailable -> fallBackToSql(result.reason)
                 is EventStreamWrite.Refused -> throw IllegalStateException("The event stream refused the cleanup audit row: ${result.reason}")
             }
         }
@@ -82,13 +93,22 @@ class CleanupAuditTableService {
 
     private fun writeThroughSql(record: CleanupAuditRecord) {
         val spark = sparkSessionProvider.getOrCreate()
-        if (!legacyTablePrepared) {
-            spark.sql(buildCreateTableSql())
-            ensureAuditTableSchemaIsCurrent(spark)
-            legacyTablePrepared = true
-        }
+        prepareLegacyTable(spark)
         spark.sql(buildInsertAuditRecordSql(record))
     }
+
+    private fun prepareLegacyTable(spark: SparkSession) {
+        if (legacyTablePrepared) return
+        spark.sql(buildCreateTableSql())
+        ensureAuditTableSchemaIsCurrent(spark)
+        legacyTablePrepared = true
+    }
+
+    private fun intentKey(
+        runId: String,
+        catalogName: String,
+        databaseName: String,
+    ): List<String> = listOf(runId, catalogName, databaseName)
 
     private fun buildCreateTableSql(): String {
         val columnDdl =
@@ -248,7 +268,7 @@ class CleanupAuditTableService {
         catalogName: String,
         databaseName: String,
     ): Boolean {
-        if (!lastWriteThroughEventStream) return readIntent(runId, externalJobId, catalogName, databaseName)
+        if (intentKey(runId, catalogName, databaseName) !in eventStreamIntents) return readIntent(runId, externalJobId, catalogName, databaseName)
         val start = nanoTime()
         while (true) {
             if (readIntent(runId, externalJobId, catalogName, databaseName, refresh = true)) return true

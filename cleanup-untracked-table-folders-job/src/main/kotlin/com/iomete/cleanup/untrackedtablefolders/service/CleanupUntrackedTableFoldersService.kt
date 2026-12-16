@@ -124,7 +124,7 @@ class CleanupUntrackedTableFoldersService {
         val runId = UUID.randomUUID().toString()
         logger.info("Cleanup run id: $runId")
         cleanupAuditTableService.logRuntimeIdentityEnvVars()
-        cleanupAuditTableService.logAuditDestination()
+        cleanupAuditTableService.prepareAuditDestination()
 
         var auditFailure: Throwable? = null
         val otherStorageIndex = OtherStorageIndex(catalogDiscoveryService, otherTablesPool, candidateDeletionGate.ticker)
