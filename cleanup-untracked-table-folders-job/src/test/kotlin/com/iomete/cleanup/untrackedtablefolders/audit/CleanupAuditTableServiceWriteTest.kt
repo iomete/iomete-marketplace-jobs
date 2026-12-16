@@ -162,4 +162,27 @@ class CleanupAuditTableServiceWriteTest {
 
         assertFalse(service.intentRecorded("run-1", "job-1", "spark_catalog", "sales"))
     }
+
+    @Test
+    fun `an intent row the event stream refused is not waited for`() {
+        val spark = spark(intentCounts = listOf(0L))
+        val service = service(spark)
+        var slept = Duration.ZERO
+        service.sleeper = { slept += it }
+        service.writeAuditRecord(sampleAuditRecord())
+        eventStream.answer(400)
+        assertThrows(IllegalStateException::class.java) { service.writeAuditRecord(sampleAuditRecord(databaseName = "other")) }
+
+        assertFalse(service.intentRecorded("run-1", "job-1", "spark_catalog", "other"))
+
+        assertEquals(Duration.ZERO, slept)
+    }
+
+    @Test
+    fun `an intent row stored twice still reads as recorded`() {
+        val service = service(spark(intentCounts = listOf(2L)))
+        service.writeAuditRecord(sampleAuditRecord())
+
+        assertTrue(service.intentRecorded("run-1", "job-1", "spark_catalog", "sales"))
+    }
 }

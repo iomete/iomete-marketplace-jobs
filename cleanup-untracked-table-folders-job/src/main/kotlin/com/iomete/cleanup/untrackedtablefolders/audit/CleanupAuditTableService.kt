@@ -31,6 +31,8 @@ class CleanupAuditTableService {
     @Volatile
     private var sqlFallbackReason: String? = null
     private var legacyTablePrepared = false
+    // Whether the last row, the intent row when intentRecorded runs, was taken by the event stream.
+    @Volatile
     private var lastWriteThroughEventStream = false
 
     internal var intentWait: Duration = INTENT_WAIT
@@ -57,6 +59,8 @@ class CleanupAuditTableService {
         logger.info(
             "Writing cleanup audit record for runId=${record.runId}, catalog=${record.catalogName}, database=${record.databaseName}, status=${record.status}"
         )
+        // Cleared first, so a write that throws is not waited for.
+        lastWriteThroughEventStream = false
         if (sqlFallbackReason == null) {
             when (val result = eventStreamAuditWriter.write(record)) {
                 EventStreamWrite.Written -> {
@@ -73,7 +77,6 @@ class CleanupAuditTableService {
                 is EventStreamWrite.Refused -> throw IllegalStateException("The event stream refused the cleanup audit row: ${result.reason}")
             }
         }
-        lastWriteThroughEventStream = false
         writeThroughSql(record)
     }
 
@@ -274,7 +277,9 @@ class CleanupAuditTableService {
                 sameJob(externalJobId, catalogName, databaseName)
                     .and(col("run_id").equalTo(lit(runId)))
                     .and(col("status").equalTo(lit(AUDIT_STATUS_INTENT))),
-            ).count() == 1L
+            // A run writes one intent row per database. A second copy, from a post the event stream took after its
+            // answer timed out and the Spark SQL write that followed, still means the row is there.
+            ).count() >= 1L
     }
 
     private fun sameJob(

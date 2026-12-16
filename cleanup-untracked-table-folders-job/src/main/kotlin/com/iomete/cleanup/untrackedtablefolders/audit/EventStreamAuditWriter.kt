@@ -34,7 +34,11 @@ class EventStreamAuditWriter {
     @Inject
     lateinit var sparkSessionProvider: SparkSessionProvider
 
-    internal var httpClient: HttpClient = HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).build()
+    internal var httpClient: HttpClient = HttpClient.newBuilder()
+            // HTTP/2 over plain http would send an h2c upgrade with every POST, which a proxy may pass on.
+            .version(HttpClient.Version.HTTP_1_1)
+            .connectTimeout(CONNECT_TIMEOUT)
+            .build()
     internal var requestTimeout: Duration = REQUEST_TIMEOUT
     internal var retryDelay: Duration = OVERLOADED_RETRY_DELAY
     internal var sleeper: (Duration) -> Unit = { Thread.sleep(it.toMillis()) }

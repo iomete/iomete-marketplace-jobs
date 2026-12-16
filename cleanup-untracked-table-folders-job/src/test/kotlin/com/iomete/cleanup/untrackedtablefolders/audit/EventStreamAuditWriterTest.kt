@@ -22,7 +22,7 @@ import scala.Option
 
 /** A local stand-in for the event stream: answers each post with the next status and records what it got. */
 class FakeEventStream : AutoCloseable {
-    data class Request(val method: String, val path: String, val table: String?, val contentType: String?, val body: String)
+    data class Request(val method: String, val path: String, val table: String?, val contentType: String?, val body: String, val protocol: String, val upgrade: String?)
 
     val requests = CopyOnWriteArrayList<Request>()
     private val statuses = ArrayDeque<Int>()
@@ -37,6 +37,8 @@ class FakeEventStream : AutoCloseable {
                     table = exchange.requestHeaders.getFirst("table"),
                     contentType = exchange.requestHeaders.getFirst("Content-Type"),
                     body = exchange.requestBody.readAllBytes().toString(Charsets.UTF_8),
+                    protocol = exchange.protocol,
+                    upgrade = exchange.requestHeaders.getFirst("Upgrade"),
                 )
             val status = synchronized(statuses) { statuses.removeFirstOrNull() } ?: 200
             val body = (if (status == 200) """{"code":"OK"}""" else """{"code":"ERR","message":"status $status"}""").toByteArray()
@@ -135,6 +137,8 @@ class EventStreamAuditWriterTest {
         assertEquals("/compute/ingest", request.path)
         assertEquals("spark_catalog.iomete_system_db.cleanup_untracked_table_folder_runs", request.table)
         assertEquals("application/json", request.contentType)
+        assertEquals("HTTP/1.1", request.protocol)
+        assertNull(request.upgrade)
     }
 
     @Test
