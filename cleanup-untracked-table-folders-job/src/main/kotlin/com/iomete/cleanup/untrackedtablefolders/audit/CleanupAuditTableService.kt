@@ -1,10 +1,12 @@
 package com.iomete.cleanup.untrackedtablefolders.audit
 
 import com.iomete.cleanup.untrackedtablefolders.logging.SafeLogger
+import com.iomete.cleanup.untrackedtablefolders.logging.SafeText
 import com.iomete.cleanup.untrackedtablefolders.spark.SparkSessionProvider
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
 import java.sql.Timestamp
+import java.time.Duration
 import java.time.Instant
 import org.apache.spark.sql.Column
 import org.apache.spark.sql.Row
@@ -22,14 +24,67 @@ class CleanupAuditTableService {
     @Inject
     lateinit var sparkSessionProvider: SparkSessionProvider
 
-    fun ensureAuditTableExists() {
-        logger.info("Ensuring cleanup audit table exists: $AUDIT_TABLE_NAME")
+    @Inject
+    lateinit var eventStreamAuditWriter: EventStreamAuditWriter
 
+    /** Why rows go through Spark SQL in this run, or null while they go to the event stream. */
+    @Volatile
+    private var sqlFallbackReason: String? = null
+    private var legacyTablePrepared = false
+    private var lastWriteThroughEventStream = false
+
+    internal var intentWait: Duration = INTENT_WAIT
+    internal var intentPollInterval: Duration = INTENT_POLL_INTERVAL
+    internal var sleeper: (Duration) -> Unit = { Thread.sleep(it.toMillis()) }
+    internal var nanoTime: () -> Long = System::nanoTime
+
+    /** Logs where this run's audit rows go. Nothing is created: the platform creates the audit table. */
+    fun logAuditDestination() {
+        eventStreamAuditWriter.ingestUrl().fold(
+            onSuccess = { logger.info("Cleanup audit rows go to $AUDIT_TABLE_NAME through the event stream at $it") },
+            onFailure = { logger.info("Cleanup audit rows go to $AUDIT_TABLE_NAME, with no event stream: ${SafeText.errorMessage(it)}") },
+        )
+    }
+
+    /**
+     * Posts the row to the event stream. Where the platform has no `/compute/ingest`, or not this table, the row and
+     * every later one of the run are written as before, with Spark SQL, creating the table if it is missing. That
+     * fallback is for platforms older than PLA-2372 and goes once users are denied `iomete_system_db`. A row the event
+     * stream refuses for another reason is not written, and this throws.
+     */
+    @Synchronized
+    fun writeAuditRecord(record: CleanupAuditRecord) {
+        logger.info(
+            "Writing cleanup audit record for runId=${record.runId}, catalog=${record.catalogName}, database=${record.databaseName}, status=${record.status}"
+        )
+        if (sqlFallbackReason == null) {
+            when (val result = eventStreamAuditWriter.write(record)) {
+                EventStreamWrite.Written -> {
+                    lastWriteThroughEventStream = true
+                    return
+                }
+                is EventStreamWrite.Unavailable -> {
+                    sqlFallbackReason = result.reason
+                    logger.warn(
+                        "The event stream cannot take cleanup audit rows on this platform, so this run writes them to " +
+                            "$AUDIT_TABLE_NAME with Spark SQL: ${result.reason}"
+                    )
+                }
+                is EventStreamWrite.Refused -> throw IllegalStateException("The event stream refused the cleanup audit row: ${result.reason}")
+            }
+        }
+        lastWriteThroughEventStream = false
+        writeThroughSql(record)
+    }
+
+    private fun writeThroughSql(record: CleanupAuditRecord) {
         val spark = sparkSessionProvider.getOrCreate()
-
-        spark.sql(buildCreateTableSql())
-
-        ensureAuditTableSchemaIsCurrent()
+        if (!legacyTablePrepared) {
+            spark.sql(buildCreateTableSql())
+            ensureAuditTableSchemaIsCurrent(spark)
+            legacyTablePrepared = true
+        }
+        spark.sql(buildInsertAuditRecordSql(record))
     }
 
     private fun buildCreateTableSql(): String {
@@ -47,8 +102,7 @@ class CleanupAuditTableService {
             """.trimIndent()
     }
 
-    private fun ensureAuditTableSchemaIsCurrent() {
-        val spark = sparkSessionProvider.getOrCreate()
+    private fun ensureAuditTableSchemaIsCurrent(spark: SparkSession) {
         val existingColumns = spark.table(AUDIT_TABLE_NAME).schema().fieldNames().map { it.lowercase() }.toSet()
         AUDIT_TABLE_COLUMNS.forEach { (name, type) ->
             if (name !in existingColumns) {
@@ -56,13 +110,6 @@ class CleanupAuditTableService {
                 spark.sql("ALTER TABLE $AUDIT_TABLE_NAME ADD COLUMN $name $type")
             }
         }
-    }
-
-    fun writeAuditRecord(record: CleanupAuditRecord) {
-        logger.info(
-            "Writing cleanup audit record for runId=${record.runId}, catalog=${record.catalogName}, database=${record.databaseName}, status=${record.status}"
-        )
-        sparkSessionProvider.getOrCreate().sql(buildInsertAuditRecordSql(record))
     }
 
     internal fun buildInsertAuditRecordSql(record: CleanupAuditRecord): String =
@@ -188,19 +235,47 @@ class CleanupAuditTableService {
         }
     }
 
-    /** Whether the deletion intent row of [runId] reads back. */
+    /**
+     * Whether the deletion intent row of [runId] reads back. A row the event stream took reaches the table a minute or
+     * two later, when the event stream loads its files, so it is read again until it shows or [intentWait] passes.
+     */
     fun intentRecorded(
         runId: String,
         externalJobId: String,
         catalogName: String,
         databaseName: String,
-    ): Boolean =
-        sparkSessionProvider.getOrCreate().table(AUDIT_TABLE_NAME)
+    ): Boolean {
+        if (!lastWriteThroughEventStream) return readIntent(runId, externalJobId, catalogName, databaseName)
+        val start = nanoTime()
+        while (true) {
+            if (readIntent(runId, externalJobId, catalogName, databaseName, refresh = true)) return true
+            val waited = Duration.ofNanos(nanoTime() - start)
+            if (waited >= intentWait) {
+                logger.warn("The deletion intent row did not show in $AUDIT_TABLE_NAME within ${intentWait.toSeconds()} seconds of the event stream taking it")
+                return false
+            }
+            logger.info("Waiting for the event stream to load the deletion intent row into $AUDIT_TABLE_NAME (${waited.toSeconds()} seconds so far)")
+            sleeper(intentPollInterval)
+        }
+    }
+
+    private fun readIntent(
+        runId: String,
+        externalJobId: String,
+        catalogName: String,
+        databaseName: String,
+        refresh: Boolean = false,
+    ): Boolean {
+        val spark = sparkSessionProvider.getOrCreate()
+        // The catalog may keep the table's metadata for a while, which would hide a commit the event stream just made.
+        if (refresh) runCatching { spark.catalog().refreshTable(AUDIT_TABLE_NAME) }
+        return spark.table(AUDIT_TABLE_NAME)
             .where(
                 sameJob(externalJobId, catalogName, databaseName)
                     .and(col("run_id").equalTo(lit(runId)))
                     .and(col("status").equalTo(lit(AUDIT_STATUS_INTENT))),
             ).count() == 1L
+    }
 
     private fun sameJob(
         externalJobId: String,
@@ -320,6 +395,11 @@ class CleanupAuditTableService {
         value?.let { "${it}L" } ?: "CAST(NULL AS BIGINT)"
 
     companion object {
+        // How long a deletion intent row the event stream took may take to show in the table. The event stream closes
+        // a file within a minute and loads it within seconds after, unless its Spark load is slow.
+        private val INTENT_WAIT: Duration = Duration.ofMinutes(5)
+        private val INTENT_POLL_INTERVAL: Duration = Duration.ofSeconds(10)
+
         // Write-audit-publish stages a write as an unpublished snapshot, so a row the job wrote may not be read back.
         private val WAP_SESSION_KEYS = listOf("spark.wap.id", "spark.wap.branch")
         private const val WAP_TABLE_PROPERTY = "write.wap.enabled"
@@ -414,7 +494,9 @@ class CleanupAuditTableService {
         private val AUDIT_TIMESTAMP_FORMAT: DateTimeFormatter =
             DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss.SSSSSSXXX").withZone(ZoneOffset.UTC)
 
-        private val AUDIT_TABLE_COLUMNS: List<Pair<String, String>> = listOf(
+        // iom-rest-catalog creates the table with this layout (JobTables.kt). The SQL fallback creates it only where
+        // the platform did not.
+        internal val AUDIT_TABLE_COLUMNS: List<Pair<String, String>> = listOf(
             "run_id" to "STRING",
             "spark_app_id" to "STRING",
             "runtime_compute_id" to "STRING",

@@ -137,17 +137,6 @@ class OperationalIntegrityFlowTest {
     }
 
     @Test
-    fun `a failure to prepare the audit table deletes nothing`() {
-        database("a", orphans = listOf("orphan"))
-        val flow = flow(listOf("a"))
-        every { flow.service.cleanupAuditTableService.ensureAuditTableExists() } throws IllegalStateException("cannot create audit table")
-
-        assertThrows(IllegalStateException::class.java) { flow.run() }
-
-        assertTrue(flow.objectExists("${location("a", "orphan")}/part-0.parquet"))
-    }
-
-    @Test
     fun `an audit failure while skipping an unsafe scan root blocks deletion in later databases`() {
         database("a", orphans = emptyList(), databaseLocation = WAREHOUSE)
         database("b", orphans = listOf("orphan"))

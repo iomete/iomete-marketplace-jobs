@@ -55,9 +55,6 @@ The job separates discovery, candidate detection, deletion, and audit writing. T
 Load config
   |
   v
-Ensure audit table exists
-  |
-  v
 For each configured database
   |
   v
@@ -773,7 +770,8 @@ The log report gives the same under `awaiting_confirmation`.
 
 In deletion mode, before the first delete of a database, the job writes a row with `status=INTENT` and
 `status_reason=deletion_intent`. Its `candidate_folders` lists the folders about to be deleted. The job
-then reads the row back. If the write or the read fails, nothing is deleted in that database and its row
+then reads the row back, waiting up to 5 minutes for a row the event stream took to show (see
+[Where audit rows go](#where-audit-rows-go)). If the write or the read fails, nothing is deleted in that database and its row
 is `BLOCKED` with `status_reason=deletion_intent_not_recorded`. An intent row is not an outcome. The
 database's outcome is the other row of the same `run_id`. If that row is missing, the run ended during
 deletion, and later runs do not confirm the folders the intent names. If that row is `BLOCKED`, the run
@@ -1401,9 +1399,45 @@ Audit rows include:
 - Start and end times
 - Fingerprints of the inspected folders and the previous row's run ID
 
-### How audit values are written
+### Where audit rows go
 
-The job writes each row with an `INSERT` statement. Values are stored exactly as the job had them:
+The platform creates the audit table (iom-rest-catalog, since PLA-2372). The job posts each row as JSON to
+the event stream's `/compute/ingest`, with the header `table: spark_catalog.iomete_system_db.cleanup_untracked_table_folder_runs`.
+The event stream writes the row to the table with platform credentials, not through Ranger as the job's
+user, so the job keeps recording runs once users are denied `iomete_system_db`.
+
+- The URL comes from the Spark setting `spark.iomete.audit.log.service.url`, which the platform sets to the
+  event stream's `/internal/ingest`, directly or through the data plane gateway. The job posts to
+  `/compute/ingest` at the same address instead, the path that takes job tables from Spark.
+- The keys of the JSON row are the table's column names. Times are sent as epoch milliseconds, which is how
+  the event stream stores them. Rows written this way keep milliseconds; rows the job wrote with SQL kept
+  microseconds.
+- The event stream answers once the row is on its disk, and loads it into the table about a minute later.
+  A row is not readable right after it is written.
+- The job no longer runs `CREATE TABLE` or `ALTER TABLE` when the event stream takes its rows.
+
+**Older platforms.** If the event stream cannot take the row (no URL set, no connection, or HTTP 401, 403,
+404 or 405), the job logs one warning and writes this row and every later row of the run with Spark SQL as
+before: it creates the table if it is missing, adds missing columns, and runs an `INSERT`. Any other answer
+from the event stream (for example 400 or 500, or 503 three times) is an audit write failure, see
+[Audit write failures](#audit-write-failures). This fallback is removed once users are denied the system database.
+
+**Deletion intent rows.** In deletion mode the job writes an intent row before the first delete of a
+database and reads it back (see [Deletion intent](#deletion-intent)). A row the event stream took
+shows in the table only after the event stream loads it, so the job reads the table again every 10 seconds,
+for at most 5 minutes. If the row does not show by then, the database is `BLOCKED` with
+`status_reason=deletion_intent_not_recorded` and nothing in it is deleted. A deletion run therefore takes
+about a minute or two longer for each database it deletes in.
+
+**Reading.** The job reads earlier rows of the table (confirmation history, intent rows) with Spark SQL,
+as the job's user. Once users are denied `iomete_system_db`, that read needs a grant for the job's user.
+Who gets it is an open decision (ADR-0031). Without it, reads fail: folders are held as
+`confirmation_history_unreadable` and deletion is blocked with `deletion_intent_not_recorded`. Nothing is
+deleted wrongly, but nothing is deleted.
+
+### How audit values are written with Spark SQL
+
+On the Spark SQL fallback, the job writes each row with an `INSERT` statement. Values are stored exactly as the job had them:
 
 - A quote or a backslash in a text value is escaped with a backslash. Older versions of this job
   dropped single quotes from stored text.
@@ -1748,8 +1782,8 @@ Later databases in the same run continue, as long as this audit row was written.
 
 ## Audit write failures
 
-The audit table must be available before any database is processed. If it cannot be created or
-prepared, the job fails before scanning or deleting anything.
+The job does not check the audit table before it starts. The platform creates it, and on an older
+platform the Spark SQL fallback creates it with the first row (see [Where audit rows go](#where-audit-rows-go)).
 
 If an audit row cannot be written during the run, the job no longer has a reliable record of what
 it did. From that point on:
