@@ -1,3 +1,4 @@
+import json
 import logging
 import time
 from datetime import datetime, timezone, timedelta
@@ -23,6 +24,10 @@ INGEST_URL_CONF = "spark.iomete.audit.log.service.url"
 INTERNAL_INGEST_PATH = "/internal/ingest"
 COMPUTE_INGEST_PATH = "/compute/ingest"
 INGEST_TIMEOUT_SECONDS = (5, 30)
+# The event stream refuses a body over 5 MB; one batch of orphan-file rows can be bigger.
+MAX_REQUEST_BYTES = 4 * 1024 * 1024
+# Passing failures in a row after which the event stream is not asked again in this run.
+MAX_CONSECUTIVE_FAILURES = 3
 
 # The platform has no /compute/ingest or does not let this job write: every later request would fail alike.
 UNAVAILABLE_STATUSES = {401, 403, 404, 405}
@@ -79,8 +84,35 @@ def to_event(row: Dict[str, Any]) -> Dict[str, Any]:
     return {key: _epoch_millis(value) if isinstance(value, datetime) else value for key, value in row.items()}
 
 
-class EventStreamUnavailable(Exception):
-    """The event stream cannot take this job's rows on this platform."""
+class EventStreamError(Exception):
+    """A request to the event stream failed.
+
+    `sent` rows from the start of the batch were taken before it. `lasting` means every later request
+    would fail alike: the platform has no /compute/ingest, or does not let this job write.
+    """
+
+    def __init__(self, message: str, lasting: bool = False, sent: int = 0):
+        super().__init__(message)
+        self.lasting = lasting
+        self.sent = sent
+
+
+def _request_bodies(events: List[Dict[str, Any]]):
+    """JSON array bodies of whole events, each under MAX_REQUEST_BYTES unless one event alone is larger.
+
+    Yields (body, number of events in it).
+    """
+    parts: List[bytes] = []
+    size = 2
+    for event in events:
+        part = json.dumps(event, separators=(",", ":")).encode("utf-8")
+        if parts and size + len(part) + 1 > MAX_REQUEST_BYTES:
+            yield b"[" + b",".join(parts) + b"]", len(parts)
+            parts, size = [], 2
+        parts.append(part)
+        size += len(part) + 1
+    if parts:
+        yield b"[" + b",".join(parts) + b"]", len(parts)
 
 
 class EventStreamWriter:
@@ -91,20 +123,33 @@ class EventStreamWriter:
         self.session = session or requests.Session()
 
     def write(self, table: str, rows: List[Dict[str, Any]]):
+        """Sends the rows in order, in as many requests as the size limit needs. Raises EventStreamError."""
+        sent = 0
+        for body, count in _request_bodies([to_event(row) for row in rows]):
+            try:
+                self._post(table, body)
+            except EventStreamError as e:
+                e.sent = sent
+                raise
+            sent += count
+
+    def _post(self, table: str, body: bytes):
         try:
             response = self.session.post(
                 self.url,
-                json=[to_event(row) for row in rows],
-                headers={"table": table},
+                data=body,
+                headers={"table": table, "Content-Type": "application/json"},
                 timeout=INGEST_TIMEOUT_SECONDS,
             )
-        except requests.ConnectionError as e:
-            raise EventStreamUnavailable(f"cannot reach {self.url}: {e}") from e
+        except (requests.ConnectionError, requests.exceptions.InvalidURL,
+                requests.exceptions.MissingSchema, requests.exceptions.InvalidSchema) as e:
+            raise EventStreamError(f"cannot reach {self.url}: {e}", lasting=True) from e
+        except requests.RequestException as e:
+            raise EventStreamError(f"request to {self.url} failed: {e}") from e
 
-        if response.status_code in UNAVAILABLE_STATUSES:
-            raise EventStreamUnavailable(f"{self.url} answered {response.status_code}: {response.text[:200]}")
         if not 200 <= response.status_code < 300:
-            raise RuntimeError(f"{self.url} answered {response.status_code}: {response.text[:200]}")
+            raise EventStreamError(f"{self.url} answered {response.status_code}: {response.text[:200]}",
+                                   lasting=response.status_code in UNAVAILABLE_STATUSES)
 
 
 class SparkSqlWriter:
@@ -120,8 +165,13 @@ class SparkSqlWriter:
     def write(self, table: str, rows: List[Dict[str, Any]]):
         self._ensure_tables()
         schema = METRICS_SCHEMA if table == METRICS_TABLE else ERRORS_SCHEMA
-        df = self.spark.createDataFrame(rows, schema=schema)
-        df.write.mode("append").insertInto(table)
+        try:
+            df = self.spark.createDataFrame(rows, schema=schema)
+            df.write.mode("append").insertInto(table)
+        except Exception:
+            # Maybe a create failed for a passing reason: prepare the tables again on the next flush.
+            self._tables_ensured = False
+            raise
 
     def _ensure_tables(self):
         if self._tables_ensured:
@@ -181,38 +231,48 @@ class StatsWriter:
                  fallback: Optional[SparkSqlWriter] = None):
         self.event_stream = event_stream
         self.fallback = fallback or SparkSqlWriter(spark)
-        self._warned = False
+        self._consecutive_failures = 0
+        self._warned_batch = False
         if event_stream is None:
-            self._warn_fallback(f"{INGEST_URL_CONF} is not set")
+            self._stop_using_event_stream(f"{INGEST_URL_CONF} is not set")
 
-    def write(self, table: str, rows: List[Dict[str, Any]]) -> bool:
-        """Writes the rows; False when neither path took them."""
+    def write(self, table: str, rows: List[Dict[str, Any]]) -> int:
+        """Writes the rows; returns how many, from the start of the list, either path took."""
+        sent = 0
         if self.event_stream is not None:
             try:
                 self.event_stream.write(table, rows)
-                return True
-            except EventStreamUnavailable as e:
-                # Same answer for every later batch: stop asking.
-                self.event_stream = None
-                self._warn_fallback(str(e))
+                self._consecutive_failures = 0
+                return len(rows)
+            except EventStreamError as e:
+                sent = e.sent
+                self._event_stream_failed(str(e), e.lasting)
             except Exception as e:
-                # Maybe passing (overload, a timeout): this batch only.
-                self._warn_fallback(f"this batch failed: {e}")
+                self._event_stream_failed(str(e), lasting=False)
 
         try:
-            self.fallback.write(table, rows)
-            return True
+            self.fallback.write(table, rows[sent:])
+            return len(rows)
         except Exception as e:
-            logger.error(f"Could not write {len(rows)} stats records to {table}: {e}")
-            return False
+            logger.error(f"Could not write {len(rows) - sent} stats records to {table}: {e}")
+            return sent
 
-    def _warn_fallback(self, reason: str):
-        if self._warned:
-            logger.info(f"Writing stats through Spark SQL: {reason}")
-            return
-        self._warned = True
-        logger.warning(f"Writing stats through Spark SQL instead of the event stream ({COMPUTE_INGEST_PATH}): {reason}. "
-                       f"This path stops working once the system database is closed to users.")
+    def _event_stream_failed(self, reason: str, lasting: bool):
+        self._consecutive_failures += 1
+        if lasting or self._consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+            # Every later batch would fail alike, or wait for a timeout while compaction threads queue on the lock.
+            self._stop_using_event_stream(reason)
+        elif not self._warned_batch:
+            self._warned_batch = True
+            logger.warning(f"A stats batch went through Spark SQL instead of the event stream: {reason}")
+        else:
+            logger.info(f"A stats batch went through Spark SQL instead of the event stream: {reason}")
+
+    def _stop_using_event_stream(self, reason: str):
+        self.event_stream = None
+        logger.warning(f"Writing stats through Spark SQL instead of the event stream ({COMPUTE_INGEST_PATH}) "
+                       f"for the rest of the run: {reason}. This path stops working once the system database "
+                       f"is closed to users.")
 
 
 def create_stats_writer(spark: SparkSession) -> StatsWriter:
@@ -283,10 +343,11 @@ class StatsBatcher:
         if not batch or self.writer is None:
             return
 
-        if self.writer.write(table, list(batch)):
-            logger.info(f"Flushed {len(batch)} {kind} records to {table}")
-            batch.clear()
-        # Otherwise keep the batch for the next flush.
+        written = self.writer.write(table, list(batch))
+        if written:
+            logger.info(f"Flushed {written} {kind} records to {table}")
+            del batch[:written]
+        # The rest stays for the next flush.
 
     def flush_all(self):
         """Flush all remaining records in both batches."""

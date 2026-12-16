@@ -2,6 +2,7 @@
 
 import json
 import logging
+import socket
 import threading
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -62,6 +63,13 @@ class EventStream:
     def __exit__(self, *exc):
         self.server.shutdown()
         self.server.server_close()
+
+
+@pytest.fixture(autouse=True)
+def restore_global_batcher():
+    saved = stats_emitter._stats_batcher
+    yield
+    stats_emitter._stats_batcher = saved
 
 
 def spark_with(url=None):
@@ -202,15 +210,15 @@ class TestFallback:
         assert len(fallback_warnings(caplog)) == 1
 
     def test_an_unreachable_event_stream_writes_through_spark_sql(self, caplog):
-        with EventStream() as stream:
-            url = stream.internal_url
-        # The server is gone: connection refused.
-        spark = spark_with(url)
-        init_emitter(spark, batch_size=1)
-        with caplog.at_level(logging.WARNING):
-            add_metric(stats_emitter._stats_batcher)
-            add_error(stats_emitter._stats_batcher)
-        close_emitter(spark)
+        # A bound port nobody listens on: connection refused, and no other process can take it meanwhile.
+        with socket.socket() as closed_port:
+            closed_port.bind(("127.0.0.1", 0))
+            spark = spark_with(f"http://127.0.0.1:{closed_port.getsockname()[1]}/internal/ingest")
+            init_emitter(spark, batch_size=1)
+            with caplog.at_level(logging.WARNING):
+                add_metric(stats_emitter._stats_batcher)
+                add_error(stats_emitter._stats_batcher)
+            close_emitter(spark)
 
         self.assert_written_through_spark_sql(spark)
         assert len(fallback_warnings(caplog)) == 1
@@ -255,6 +263,52 @@ class TestFallback:
 
         spark.createDataFrame.return_value.write.mode.return_value.insertInto.assert_called_once_with(METRICS_TABLE)
 
+    def test_repeated_passing_failures_stop_using_the_event_stream(self, caplog):
+        with EventStream(status=503) as stream:
+            spark = spark_with(stream.internal_url)
+            init_emitter(spark, batch_size=1)
+            with caplog.at_level(logging.WARNING):
+                for _ in range(5):
+                    add_metric(stats_emitter._stats_batcher)
+            close_emitter(spark)
+
+        assert len(stream.requests) == stats_emitter.MAX_CONSECUTIVE_FAILURES
+        assert spark.createDataFrame.call_count == 5
+        assert len(lasting_fallback_warnings(caplog)) == 1
+
+    def test_a_lasting_failure_after_a_passing_one_is_still_a_warning(self, caplog):
+        with EventStream(status=503) as stream:
+            spark = spark_with(stream.internal_url)
+            init_emitter(spark, batch_size=1)
+            with caplog.at_level(logging.WARNING):
+                add_metric(stats_emitter._stats_batcher)
+                stream.status = 404
+                add_metric(stats_emitter._stats_batcher)
+            close_emitter(spark)
+
+        assert len(fallback_warnings(caplog)) == 2
+        assert len(lasting_fallback_warnings(caplog)) == 1
+
+    def test_a_url_without_a_scheme_stops_using_the_event_stream(self):
+        spark = spark_with("iom-event-stream:4444/internal/ingest")
+        init_emitter(spark, batch_size=1)
+        add_metric(stats_emitter._stats_batcher)
+
+        assert stats_emitter._stats_batcher.writer.event_stream is None
+        assert spark.createDataFrame.call_count == 1
+
+    def test_the_fallback_prepares_the_tables_again_after_a_failed_insert(self):
+        spark = spark_with(None)
+        spark.createDataFrame.side_effect = [Exception("table not found"), MagicMock()]
+        init_emitter(spark, batch_size=1)
+        batcher = stats_emitter._stats_batcher
+
+        add_metric(batcher)
+        close_emitter(spark)
+
+        assert len(sql_statements(spark)) == 10
+        assert batcher.metrics_batch == []
+
     def test_when_both_paths_fail_nothing_is_raised_and_the_rows_are_kept(self):
         spark = spark_with(None)
         spark.createDataFrame.side_effect = Exception("access denied")
@@ -283,6 +337,10 @@ def fallback_warnings(caplog):
             if r.levelno == logging.WARNING and "instead of the event stream" in r.getMessage()]
 
 
+def lasting_fallback_warnings(caplog):
+    return [r for r in fallback_warnings(caplog) if "for the rest of the run" in r.getMessage()]
+
+
 class TestEventStreamWriter:
 
     def test_a_timeout_is_a_passing_failure(self):
@@ -291,7 +349,7 @@ class TestEventStreamWriter:
         writer = StatsWriter(MagicMock(), EventStreamWriter("http://x/compute/ingest", session),
                              fallback=MagicMock(spec=SparkSqlWriter))
 
-        assert writer.write(METRICS_TABLE, [{"start_time": START}]) is True
+        assert writer.write(METRICS_TABLE, [{"start_time": START}]) == 1
         assert writer.event_stream is not None
         writer.fallback.write.assert_called_once()
 
@@ -310,9 +368,59 @@ class TestEventStreamWriter:
         EventStreamWriter("http://x/compute/ingest", session).write(
             METRICS_TABLE, [{"start_time": START.replace(tzinfo=None)}])
 
-        assert session.post.call_args.kwargs["json"] == [{"start_time": START_MILLIS}]
+        assert json.loads(session.post.call_args.kwargs["data"]) == [{"start_time": START_MILLIS}]
 
     def test_a_batcher_without_a_writer_keeps_its_rows(self):
         batcher = StatsBatcher(batch_size=1)
         add_metric(batcher)
         assert len(batcher.metrics_batch) == 1
+
+
+class TestRequestSize:
+
+    def test_a_batch_over_the_size_limit_is_split_into_requests(self, monkeypatch):
+        monkeypatch.setattr(stats_emitter, "MAX_REQUEST_BYTES", 1000)
+        with EventStream() as stream:
+            spark = spark_with(stream.internal_url)
+            init_emitter(spark, batch_size=10)
+            batcher = stats_emitter._stats_batcher
+            for i in range(10):
+                add_metric(batcher, query=f"q{i}-" + "x" * 300)
+            close_emitter(spark)
+
+        assert len(stream.requests) > 1
+        assert all(len(json.dumps(r["body"], separators=(",", ":"))) <= 1000 for r in stream.requests)
+        sent = [row["query"][:3].rstrip("-") for r in stream.requests for row in r["body"]]
+        assert sent == [f"q{i}" for i in range(10)]
+        assert batcher.metrics_batch == []
+        spark.createDataFrame.assert_not_called()
+
+    def test_only_the_rows_not_sent_go_through_spark_sql(self, monkeypatch):
+        monkeypatch.setattr(stats_emitter, "MAX_REQUEST_BYTES", 1000)
+        session = MagicMock()
+        session.post.side_effect = [MagicMock(status_code=200), MagicMock(status_code=503, text="busy")]
+        fallback = MagicMock(spec=SparkSqlWriter)
+        writer = StatsWriter(MagicMock(), EventStreamWriter("http://x/compute/ingest", session), fallback=fallback)
+        rows = [{"query": f"q{i}-" + "x" * 300} for i in range(4)]
+
+        assert writer.write(METRICS_TABLE, rows) == 4
+
+        first_request = json.loads(session.post.call_args_list[0].kwargs["data"])
+        assert fallback.write.call_args.args == (METRICS_TABLE, rows[len(first_request):])
+
+    def test_rows_already_sent_are_not_kept_when_the_fallback_fails(self, monkeypatch):
+        monkeypatch.setattr(stats_emitter, "MAX_REQUEST_BYTES", 1000)
+        session = MagicMock()
+        session.post.side_effect = [MagicMock(status_code=200), MagicMock(status_code=503, text="busy")]
+        fallback = MagicMock(spec=SparkSqlWriter)
+        fallback.write.side_effect = Exception("access denied")
+        writer = StatsWriter(MagicMock(), EventStreamWriter("http://x/compute/ingest", session), fallback=fallback)
+        batcher = StatsBatcher(batch_size=100)
+        batcher.writer = writer
+        for i in range(4):
+            add_metric(batcher, query=f"q{i}-" + "x" * 300)
+
+        batcher.flush_all()
+
+        sent = len(json.loads(session.post.call_args_list[0].kwargs["data"]))
+        assert [row["query"][:2] for row in batcher.metrics_batch] == [f"q{i}" for i in range(sent, 4)]
