@@ -124,8 +124,9 @@ def _request_bodies(events: List[Dict[str, Any]]):
 def _never_connected(error: BaseException) -> bool:
     """Whether the connection never opened: refused, unknown host or a connect timeout.
 
-    requests raises ConnectionError after the request went out too, for a reset or a close without an answer.
-    Then the event stream may have taken the rows, and the next request may well work.
+    requests raises ConnectionError after the request went out too, for a reset or a close without an answer;
+    then the event stream may have taken the rows. Only the log message tells the two apart: either is a passing
+    failure, since an event stream pod that is restarting refuses connections for a moment.
     """
     pending: List[BaseException] = [error]
     seen = set()
@@ -186,7 +187,7 @@ class EventStreamWriter:
             raise EventStreamError(f"cannot post to {self.url}: {e}", lasting=True) from e
         except requests.RequestException as e:
             if _never_connected(e):
-                raise EventStreamError(f"cannot connect to {self.url}: {e}", lasting=True) from e
+                raise EventStreamError(f"cannot connect to {self.url}: {e}") from e
             raise EventStreamError(f"no answer from {self.url}: {e}") from e
 
 

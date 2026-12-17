@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import requests
+import urllib3
 
 from config import TableMetadata
 from data_compaction_job import stats_emitter
@@ -225,19 +226,24 @@ class TestFallback:
         self.assert_written_through_spark_sql(spark)
         assert len(fallback_warnings(caplog)) == 1
 
-    def test_an_unreachable_event_stream_writes_through_spark_sql(self, caplog):
+    def test_an_unreachable_event_stream_writes_through_spark_sql_and_is_asked_again(self, caplog, monkeypatch):
         # A bound port nobody listens on: refused (on macOS, a connect timeout), and no other process can take it.
+        monkeypatch.setattr(stats_emitter, "INGEST_TIMEOUT_SECONDS", (0.5, 5))
         with socket.socket() as closed_port:
             closed_port.bind(("127.0.0.1", 0))
             spark = spark_with(f"http://127.0.0.1:{closed_port.getsockname()[1]}/internal/ingest")
             init_emitter(spark, batch_size=1)
+            writer = stats_emitter._stats_batcher.writer
             with caplog.at_level(logging.WARNING):
                 add_metric(stats_emitter._stats_batcher)
                 add_error(stats_emitter._stats_batcher)
             close_emitter(spark)
 
+        # An event stream pod that is restarting refuses connections for a moment: only three in a row stop it.
         self.assert_written_through_spark_sql(spark)
+        assert writer.event_stream is not None
         assert len(fallback_warnings(caplog)) == 1
+        assert lasting_fallback_warnings(caplog) == []
 
     @pytest.mark.parametrize("drop", ["close", "reset"])
     def test_a_connection_dropped_after_the_request_is_a_passing_failure(self, drop):
@@ -386,14 +392,22 @@ class TestEventStreamWriter:
         assert writer.event_stream is not None
         writer.fallback.write.assert_called_once()
 
-    def test_a_connect_timeout_stops_using_the_event_stream(self):
+    @pytest.mark.parametrize("error", [
+        requests.exceptions.ConnectTimeout("no connection"),
+        requests.exceptions.ConnectionError(urllib3.exceptions.MaxRetryError(
+            None, "/compute/ingest", urllib3.exceptions.NewConnectionError(None, "Connection refused"))),
+    ], ids=["connect timeout", "refused"])
+    def test_a_connection_that_never_opened_is_a_passing_failure(self, error, caplog):
         session = MagicMock()
-        session.post.side_effect = requests.exceptions.ConnectTimeout("no connection")
+        session.post.side_effect = error
         writer = StatsWriter(MagicMock(), EventStreamWriter("http://x/compute/ingest", session),
                              fallback=MagicMock(spec=SparkSqlWriter))
 
-        assert writer.write(METRICS_TABLE, [{"start_time": START}]) == 1
-        assert writer.event_stream is None
+        with caplog.at_level(logging.WARNING):
+            assert writer.write(METRICS_TABLE, [{"start_time": START}]) == 1
+        assert writer.event_stream is not None
+        writer.fallback.write.assert_called_once()
+        assert "cannot connect to http://x/compute/ingest" in fallback_warnings(caplog)[0].getMessage()
 
     def test_an_overloaded_event_stream_is_asked_again_after_a_short_wait(self):
         session = MagicMock()
