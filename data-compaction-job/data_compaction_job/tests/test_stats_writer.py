@@ -11,7 +11,6 @@ from unittest.mock import MagicMock
 
 import pytest
 import requests
-import urllib3
 
 from config import TableMetadata
 from data_compaction_job import stats_emitter
@@ -32,6 +31,8 @@ class EventStream:
 
     def __init__(self, status=200):
         self.status = status
+        # Answers for single tables, over `status`.
+        self.statuses = {}
         # "close" or "reset": read the request, then drop the connection without answering.
         self.drop = None
         self.requests = []
@@ -52,7 +53,7 @@ class EventStream:
                     self.reset = stream.drop == "reset"
                     self.close_connection = True
                     return
-                self.send_response(stream.status)
+                self.send_response(stream.statuses.get(self.headers["table"], stream.status))
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
@@ -219,12 +220,30 @@ class TestFallback:
             with caplog.at_level(logging.WARNING):
                 add_metric(stats_emitter._stats_batcher)
                 add_error(stats_emitter._stats_batcher)
+                add_metric(stats_emitter._stats_batcher)
             close_emitter(spark)
 
-        # Asked once; the next batch goes straight to Spark SQL.
-        assert len(stream.requests) == 1
-        self.assert_written_through_spark_sql(spark)
-        assert len(fallback_warnings(caplog)) == 1
+        # Asked once per table; the table's next batch goes straight to Spark SQL.
+        assert [r["table"] for r in stream.requests] == [METRICS_TABLE, ERRORS_TABLE]
+        insert = spark.createDataFrame.return_value.write.mode.return_value.insertInto
+        assert [c.args[0] for c in insert.call_args_list] == [METRICS_TABLE, ERRORS_TABLE, METRICS_TABLE]
+        assert len(lasting_fallback_warnings(caplog)) == 2
+
+    def test_a_missing_table_does_not_move_the_other_table_to_spark_sql(self):
+        with EventStream() as stream:
+            stream.statuses[ERRORS_TABLE] = 404
+            spark = spark_with(stream.internal_url)
+            init_emitter(spark, batch_size=1)
+            writer = stats_emitter._stats_batcher.writer
+            for _ in range(2):
+                add_error(stats_emitter._stats_batcher)
+                add_metric(stats_emitter._stats_batcher)
+            close_emitter(spark)
+
+        assert [r["table"] for r in stream.requests] == [ERRORS_TABLE, METRICS_TABLE, METRICS_TABLE]
+        assert writer.spark_sql_tables == {ERRORS_TABLE}
+        insert = spark.createDataFrame.return_value.write.mode.return_value.insertInto
+        assert [c.args[0] for c in insert.call_args_list] == [ERRORS_TABLE, ERRORS_TABLE]
 
     def test_an_unreachable_event_stream_writes_through_spark_sql_and_is_asked_again(self, caplog, monkeypatch):
         # A bound port nobody listens on: refused (on macOS, a connect timeout), and no other process can take it.
@@ -302,7 +321,7 @@ class TestFallback:
 
         spark.createDataFrame.return_value.write.mode.return_value.insertInto.assert_called_once_with(METRICS_TABLE)
 
-    def test_repeated_passing_failures_stop_using_the_event_stream(self, caplog):
+    def test_repeated_passing_failures_pause_the_event_stream(self, caplog):
         with EventStream(status=500) as stream:
             spark = spark_with(stream.internal_url)
             init_emitter(spark, batch_size=1)
@@ -313,7 +332,8 @@ class TestFallback:
 
         assert len(stream.requests) == stats_emitter.MAX_CONSECUTIVE_FAILURES
         assert spark.createDataFrame.call_count == 5
-        assert len(lasting_fallback_warnings(caplog)) == 1
+        assert len(pause_warnings(caplog)) == 1
+        assert lasting_fallback_warnings(caplog) == []
 
     def test_a_lasting_failure_after_a_passing_one_is_still_a_warning(self, caplog):
         with EventStream(status=500) as stream:
@@ -345,7 +365,10 @@ class TestFallback:
         add_metric(batcher)
         close_emitter(spark)
 
-        assert len(sql_statements(spark)) == 10
+        statements = sql_statements(spark)
+        assert len(statements) == 8
+        # Only the creates run again: each ALTER that works is a commit on the table.
+        assert [i for i, s in enumerate(statements) if s.startswith("ALTER")] == [3, 4]
         assert batcher.metrics_batch == []
 
     def test_when_both_paths_fail_nothing_is_raised_and_the_rows_are_kept(self):
@@ -380,6 +403,10 @@ def lasting_fallback_warnings(caplog):
     return [r for r in fallback_warnings(caplog) if "for the rest of the run" in r.getMessage()]
 
 
+def pause_warnings(caplog):
+    return [r for r in fallback_warnings(caplog) if "failures in a row" in r.getMessage()]
+
+
 class TestEventStreamWriter:
 
     def test_a_timeout_is_a_passing_failure(self):
@@ -394,8 +421,7 @@ class TestEventStreamWriter:
 
     @pytest.mark.parametrize("error", [
         requests.exceptions.ConnectTimeout("no connection"),
-        requests.exceptions.ConnectionError(urllib3.exceptions.MaxRetryError(
-            None, "/compute/ingest", urllib3.exceptions.NewConnectionError(None, "Connection refused"))),
+        requests.exceptions.ConnectionError("Connection refused"),
     ], ids=["connect timeout", "refused"])
     def test_a_connection_that_never_opened_is_a_passing_failure(self, error, caplog):
         session = MagicMock()
@@ -407,7 +433,7 @@ class TestEventStreamWriter:
             assert writer.write(METRICS_TABLE, [{"start_time": START}]) == 1
         assert writer.event_stream is not None
         writer.fallback.write.assert_called_once()
-        assert "cannot connect to http://x/compute/ingest" in fallback_warnings(caplog)[0].getMessage()
+        assert "request to http://x/compute/ingest failed" in fallback_warnings(caplog)[0].getMessage()
 
     def test_an_overloaded_event_stream_is_asked_again_after_a_short_wait(self):
         session = MagicMock()
@@ -433,6 +459,32 @@ class TestEventStreamWriter:
         writer.fallback.write.assert_called_once()
         assert writer.event_stream is not None
 
+    def test_the_event_stream_is_asked_again_after_the_pause(self):
+        session = MagicMock()
+        session.post.side_effect = requests.Timeout("slow")
+        now = [0.0]
+        writer = StatsWriter(MagicMock(), EventStreamWriter("http://x/compute/ingest", session),
+                             fallback=MagicMock(spec=SparkSqlWriter), clock=lambda: now[0])
+        failures = stats_emitter.MAX_CONSECUTIVE_FAILURES
+        for _ in range(failures + 1):
+            assert writer.write(METRICS_TABLE, [{"start_time": START}]) == 1
+        assert session.post.call_count == failures
+
+        # One more failure after the pause starts the next pause.
+        now[0] += stats_emitter.EVENT_STREAM_PAUSE_SECONDS
+        writer.write(METRICS_TABLE, [{"start_time": START}])
+        writer.write(METRICS_TABLE, [{"start_time": START}])
+        assert session.post.call_count == failures + 1
+
+        # A success ends them.
+        now[0] += stats_emitter.EVENT_STREAM_PAUSE_SECONDS
+        session.post.side_effect = None
+        session.post.return_value = MagicMock(status_code=200)
+        writer.write(METRICS_TABLE, [{"start_time": START}])
+        writer.write(METRICS_TABLE, [{"start_time": START}])
+        assert session.post.call_count == failures + 3
+        assert writer.fallback.write.call_count == failures + 3
+
     def test_a_401_stops_using_the_event_stream(self):
         session = MagicMock()
         session.post.return_value = MagicMock(status_code=401, text="no")
@@ -454,6 +506,32 @@ class TestEventStreamWriter:
         batcher = StatsBatcher(batch_size=1)
         add_metric(batcher)
         assert len(batcher.metrics_batch) == 1
+
+
+class TestKeptRows:
+
+    def test_rows_no_path_took_wait_for_another_batch_before_the_next_try(self):
+        batcher = StatsBatcher(batch_size=2)
+        batcher.writer = MagicMock(spec=StatsWriter)
+        batcher.writer.write.side_effect = [0, 4, 2]
+        for _ in range(6):
+            add_metric(batcher)
+
+        # Tried at 2 rows, not again until 4; once written, every 2 rows again.
+        assert [len(c.args[1]) for c in batcher.writer.write.call_args_list] == [2, 4, 2]
+        assert batcher.metrics_batch == []
+
+    def test_only_the_newest_batches_are_kept(self, monkeypatch, caplog):
+        monkeypatch.setattr(stats_emitter, "MAX_KEPT_BATCHES", 2)
+        batcher = StatsBatcher(batch_size=2)
+        batcher.writer = MagicMock(spec=StatsWriter)
+        batcher.writer.write.return_value = 0
+        with caplog.at_level(logging.ERROR):
+            for i in range(7):
+                add_metric(batcher, query=f"q{i}")
+
+        assert [row["query"] for row in batcher.metrics_batch] == ["q2", "q3", "q4", "q5", "q6"]
+        assert "Dropped the 2 oldest metric records" in caplog.text
 
 
 class TestRequestSize:

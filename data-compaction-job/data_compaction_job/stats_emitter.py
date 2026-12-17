@@ -4,10 +4,9 @@ import time
 from datetime import datetime, timezone, timedelta
 from functools import wraps
 from threading import Lock
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Set
 
 import requests
-import urllib3
 from pyspark.sql import SparkSession
 from pyspark.sql.types import StructType, StructField, StringType, TimestampType, MapType
 
@@ -27,16 +26,22 @@ COMPUTE_INGEST_PATH = "/compute/ingest"
 INGEST_TIMEOUT_SECONDS = (5, 30)
 # The event stream refuses a body over 5 MB; one batch of orphan-file rows can be bigger.
 MAX_REQUEST_BYTES = 4 * 1024 * 1024
-# Passing failures in a row after which the event stream is not asked again in this run.
+# Passing failures in a row after which the event stream is left alone for EVENT_STREAM_PAUSE_SECONDS.
 MAX_CONSECUTIVE_FAILURES = 3
-# The event stream answers 503 when it is overloaded: asked up to three times, 2 s and then 4 s apart, as the
-# cleanup job does.
+EVENT_STREAM_PAUSE_SECONDS = 60
+# The event stream answers 503 when it is overloaded: asked up to three times, 2 s and then 4 s apart.
 OVERLOADED_STATUS = 503
 MAX_ATTEMPTS = 3
 OVERLOADED_RETRY_DELAY_SECONDS = 2
+# Rows neither path could write wait for a later flush, up to this many batches; older ones are dropped.
+MAX_KEPT_BATCHES = 10
 
-# The platform has no /compute/ingest or does not let this job write: every later request would fail alike.
-UNAVAILABLE_STATUSES = {401, 403, 404, 405}
+# The platform does not let this job write, or its event stream has no POST /compute/ingest: every later request
+# would fail alike.
+UNAVAILABLE_STATUSES = {401, 405}
+# The table is missing (404) or not open to compute (403): every later request for that table would fail alike.
+# An event stream without /compute/ingest answers 404 too; the other table then finds out with its own request.
+TABLE_UNAVAILABLE_STATUSES = {403, 404}
 
 METRICS_SCHEMA = StructType([
     StructField("spark_app_id", StringType(), True),
@@ -94,12 +99,13 @@ class EventStreamError(Exception):
     """A request to the event stream failed.
 
     `sent` rows from the start of the batch were taken before it. `lasting` means every later request
-    would fail alike: the platform has no /compute/ingest, or does not let this job write.
+    would fail alike; for this table only when `table_only`.
     """
 
-    def __init__(self, message: str, lasting: bool = False, sent: int = 0):
+    def __init__(self, message: str, lasting: bool = False, table_only: bool = False, sent: int = 0):
         super().__init__(message)
         self.lasting = lasting
+        self.table_only = table_only
         self.sent = sent
 
 
@@ -119,29 +125,6 @@ def _request_bodies(events: List[Dict[str, Any]]):
         size += len(part) + 1
     if parts:
         yield b"[" + b",".join(parts) + b"]", len(parts)
-
-
-def _never_connected(error: BaseException) -> bool:
-    """Whether the connection never opened: refused, unknown host or a connect timeout.
-
-    requests raises ConnectionError after the request went out too, for a reset or a close without an answer;
-    then the event stream may have taken the rows. Only the log message tells the two apart: either is a passing
-    failure, since an event stream pod that is restarting refuses connections for a moment.
-    """
-    pending: List[BaseException] = [error]
-    seen = set()
-    while pending:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        if isinstance(current, (requests.exceptions.ConnectTimeout, urllib3.exceptions.NewConnectionError,
-                                urllib3.exceptions.ConnectTimeoutError)):
-            return True
-        # requests wraps urllib3's MaxRetryError, whose reason is the error that ended the connect.
-        linked = [current.__cause__, current.__context__, getattr(current, "reason", None), *current.args]
-        pending.extend(e for e in linked if isinstance(e, BaseException))
-    return False
 
 
 class EventStreamWriter:
@@ -171,8 +154,10 @@ class EventStreamWriter:
             if response.status_code == OVERLOADED_STATUS and attempt < MAX_ATTEMPTS:
                 self.sleep(OVERLOADED_RETRY_DELAY_SECONDS * attempt)
                 continue
-            raise EventStreamError(f"{self.url} answered {response.status_code}: {response.text[:200]}",
-                                   lasting=response.status_code in UNAVAILABLE_STATUSES)
+            status = response.status_code
+            raise EventStreamError(f"{self.url} answered {status}: {response.text[:200]}",
+                                   lasting=status in UNAVAILABLE_STATUSES or status in TABLE_UNAVAILABLE_STATUSES,
+                                   table_only=status in TABLE_UNAVAILABLE_STATUSES)
 
     def _send(self, table: str, body: bytes) -> requests.Response:
         try:
@@ -186,13 +171,13 @@ class EventStreamWriter:
                 requests.exceptions.InvalidSchema) as e:
             raise EventStreamError(f"cannot post to {self.url}: {e}", lasting=True) from e
         except requests.RequestException as e:
-            if _never_connected(e):
-                raise EventStreamError(f"cannot connect to {self.url}: {e}") from e
-            raise EventStreamError(f"no answer from {self.url}: {e}") from e
+            # Refused, timed out or dropped: a passing failure, since an event stream pod that is restarting refuses
+            # connections for a moment. The error says which; after a drop the event stream may have taken the rows.
+            raise EventStreamError(f"request to {self.url} failed: {e}") from e
 
 
 class SparkSqlWriter:
-    """Today's path, for platforms without /compute/ingest or without the platform-created tables.
+    """Today's path, for platforms without /compute/ingest or where the stats tables do not exist yet.
 
     It goes through Ranger as the running user. Remove it once the system database is closed to users (PLA-2372).
     """
@@ -200,6 +185,7 @@ class SparkSqlWriter:
     def __init__(self, spark: SparkSession):
         self.spark = spark
         self._tables_ensured = False
+        self._altered = False
 
     def write(self, table: str, rows: List[Dict[str, Any]]):
         self._ensure_tables()
@@ -215,7 +201,10 @@ class SparkSqlWriter:
     def _ensure_tables(self):
         if self._tables_ensured:
             return
-        for statement in _CREATE_STATEMENTS:
+        # Each ALTER that succeeds is a commit on the table: run them once, and only the creates after a failed insert.
+        statements = _CREATE_STATEMENTS if self._altered else _CREATE_STATEMENTS + _ALTER_STATEMENTS
+        self._altered = True
+        for statement in statements:
             try:
                 self.spark.sql(statement)
             except Exception as e:
@@ -255,6 +244,9 @@ _CREATE_STATEMENTS = [
   TBLPROPERTIES (
   'commit.retry.num-retries' = '200'
   )""",
+]
+
+_ALTER_STATEMENTS = [
     f"ALTER TABLE {METRICS_TABLE} SET TBLPROPERTIES ('commit.retry.num-retries' = '200')",
     f"ALTER TABLE {ERRORS_TABLE} SET TBLPROPERTIES ('commit.retry.num-retries' = '200')",
 ]
@@ -267,28 +259,35 @@ class StatsWriter:
     """
 
     def __init__(self, spark: SparkSession, event_stream: Optional[EventStreamWriter],
-                 fallback: Optional[SparkSqlWriter] = None):
+                 fallback: Optional[SparkSqlWriter] = None, clock=time.monotonic):
         self.event_stream = event_stream
         self.fallback = fallback or SparkSqlWriter(spark)
+        self.clock = clock
+        self.spark_sql_tables: Set[str] = set()
         self._consecutive_failures = 0
+        self._paused_until: Optional[float] = None
         self._warned_batch = False
+        self._warned_pause = False
         if event_stream is None:
             self._stop_using_event_stream(f"{INGEST_URL_CONF} is not set")
 
     def write(self, table: str, rows: List[Dict[str, Any]]) -> int:
         """Writes the rows; returns how many, from the start of the list, either path took."""
         sent = 0
-        if self.event_stream is not None:
+        if self._uses_event_stream(table):
             try:
                 self.event_stream.write(table, rows)
                 self._consecutive_failures = 0
+                self._paused_until = None
                 return len(rows)
             except EventStreamError as e:
                 sent = e.sent
-                self._event_stream_failed(str(e), e.lasting)
+                self._event_stream_failed(table, e)
             except Exception as e:
-                self._event_stream_failed(str(e), lasting=False)
+                self._event_stream_failed(table, EventStreamError(str(e)))
 
+        # After a read timeout or a dropped connection the event stream may have taken the rows already: writing them
+        # again risks duplicate stats rows, which beats losing them.
         try:
             self.fallback.write(table, rows[sent:])
             return len(rows)
@@ -296,20 +295,36 @@ class StatsWriter:
             logger.error(f"Could not write {len(rows) - sent} stats records to {table}: {e}")
             return sent
 
-    def _event_stream_failed(self, reason: str, lasting: bool):
-        self._consecutive_failures += 1
-        if lasting or self._consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
-            # Every later batch would fail alike, or wait for a timeout while compaction threads queue on the lock.
-            self._stop_using_event_stream(reason)
-        elif not self._warned_batch:
-            self._warned_batch = True
-            logger.warning(f"A stats batch went through Spark SQL instead of the event stream: {reason}")
-        else:
-            logger.info(f"A stats batch went through Spark SQL instead of the event stream: {reason}")
+    def _uses_event_stream(self, table: str) -> bool:
+        if self.event_stream is None or table in self.spark_sql_tables:
+            return False
+        return self._paused_until is None or self.clock() >= self._paused_until
 
-    def _stop_using_event_stream(self, reason: str):
-        self.event_stream = None
-        logger.warning(f"Writing stats through Spark SQL instead of the event stream ({COMPUTE_INGEST_PATH}) "
+    def _event_stream_failed(self, table: str, error: EventStreamError):
+        reason = str(error)
+        if error.lasting:
+            self._stop_using_event_stream(reason, table if error.table_only else None)
+            return
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+            # A hanging stream would hold the batcher lock for a read timeout on every batch. After the pause one
+            # more failure starts the next pause; a success ends them.
+            self._paused_until = self.clock() + EVENT_STREAM_PAUSE_SECONDS
+            message = (f"Writing stats through Spark SQL instead of the event stream for {EVENT_STREAM_PAUSE_SECONDS} s "
+                       f"after {self._consecutive_failures} failures in a row: {reason}")
+            warned, self._warned_pause = self._warned_pause, True
+        else:
+            message = f"A stats batch went through Spark SQL instead of the event stream: {reason}"
+            warned, self._warned_batch = self._warned_batch, True
+        logger.log(logging.INFO if warned else logging.WARNING, message)
+
+    def _stop_using_event_stream(self, reason: str, table: Optional[str] = None):
+        if table is None:
+            self.event_stream = None
+        else:
+            self.spark_sql_tables.add(table)
+        written = f"{table} stats" if table else "stats"
+        logger.warning(f"Writing {written} through Spark SQL instead of the event stream ({COMPUTE_INGEST_PATH}) "
                        f"for the rest of the run: {reason}. This path stops working once the system database "
                        f"is closed to users.")
 
@@ -335,6 +350,8 @@ class StatsBatcher:
         self.max_files_per_record = max_files_per_record
         self.spark_app_id: str = None
         self.writer: Optional[StatsWriter] = None
+        # A batch is flushed once it holds this many rows.
+        self._flush_at = {METRICS_TABLE: batch_size, ERRORS_TABLE: batch_size}
 
     def add_metric(self, spark_app_id: str, table_metadata: TableMetadata,
                    operation: str, query: str, metrics: Dict[str, str],
@@ -352,7 +369,7 @@ class StatsBatcher:
                 'end_time': end_time
             })
 
-            if len(self.metrics_batch) >= self.batch_size:
+            if len(self.metrics_batch) >= self._flush_at[METRICS_TABLE]:
                 self._flush_metrics_batch()
 
     def add_error(self, spark_app_id: str, table_metadata: TableMetadata, operation: str, error: str,
@@ -369,7 +386,7 @@ class StatsBatcher:
                 'end_time': end_time
             })
 
-            if len(self.errors_batch) >= self.batch_size:
+            if len(self.errors_batch) >= self._flush_at[ERRORS_TABLE]:
                 self._flush_errors_batch()
 
     def _flush_metrics_batch(self):
@@ -386,7 +403,14 @@ class StatsBatcher:
         if written:
             logger.info(f"Flushed {written} {kind} records to {table}")
             del batch[:written]
-        # The rest stays for the next flush.
+        # The rest stays for a later flush, up to MAX_KEPT_BATCHES batches.
+        dropped = len(batch) - MAX_KEPT_BATCHES * self.batch_size
+        if dropped > 0:
+            del batch[:dropped]
+            logger.error(f"Dropped the {dropped} oldest {kind} records for {table}: neither path could write them")
+        # Rows that could not be written wait for another batch_size rows, so a path that keeps failing is not asked
+        # again on every add.
+        self._flush_at[table] = len(batch) + self.batch_size
 
     def flush_all(self):
         """Flush all remaining records in both batches."""
@@ -397,9 +421,7 @@ class StatsBatcher:
                 self._flush_errors_batch()
 
     def set_spark_session(self, spark: SparkSession):
-        """Set the Spark session for database operations."""
-        self.spark = spark
-
+        """Takes the Spark application id the stats rows carry."""
         try:
             self.spark_app_id = spark.sparkContext.applicationId
         except Exception as e:
@@ -518,7 +540,8 @@ def init_emitter(spark: SparkSession, batch_size: int = StatsDefaults.BATCH_SIZE
     global _stats_batcher
     _stats_batcher = StatsBatcher(batch_size=batch_size, max_files_per_record=max_files_per_record)
     _stats_batcher.set_spark_session(spark)
-    # The platform creates the stats tables (iom-rest-catalog); the fallback creates them only where it did not.
+    # The platform does not create the stats tables (ADR-0032). The Spark SQL fallback creates them where the event
+    # stream answers 404, until the system database is closed to users; after that an admin creates them.
     _stats_batcher.writer = create_stats_writer(spark)
 
 
