@@ -425,18 +425,18 @@ uvloop = ["uvloop (>=0.15.2) ; sys_platform != \"win32\"", "winloop (>=0.5.0) ; 
 
 [[package]]
 name = "boto3"
-version = "1.45.4"
+version = "1.45.5"
 description = "The AWS SDK for Python (Boto3)"
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "boto3-1.45.4-py3-none-any.whl", hash = "sha256:3a37ce5a25223c52f0fe60a1a935ba80d180b9c2d7d48f18844641c1d3046c51"},
-    {file = "boto3-1.45.4.tar.gz", hash = "sha256:1a2cac552072657800898e5943976d4ef337afb50d28707b23c7118d8c6cb1c5"},
+    {file = "boto3-1.45.5-py3-none-any.whl", hash = "sha256:2c409a88c1da3402fbd6d0db87dc4bd77d0815b4ae95f9dc8a79cd7164900b82"},
+    {file = "boto3-1.45.5.tar.gz", hash = "sha256:f1f254d8a83fcc177244188361172ebfc33a6de4b033523b9a233f8f73a722b8"},
 ]
 
 [package.dependencies]
-botocore = ">=1.45.4,<1.46.0"
+botocore = ">=1.45.5,<1.46.0"
 jmespath = ">=0.7.1,<2.0.0"
 s3transfer = ">=0.19.0,<0.20.0"
 
@@ -445,14 +445,14 @@ crt = ["botocore[crt] (>=1.21.0,<2.0a0)"]
 
 [[package]]
 name = "botocore"
-version = "1.45.4"
+version = "1.45.5"
 description = "Low-level, data-driven core of boto 3."
 optional = false
 python-versions = ">=3.10"
 groups = ["main"]
 files = [
-    {file = "botocore-1.45.4-py3-none-any.whl", hash = "sha256:46b85282ed02fa740ff06b623f9d98dfb779dff27861967b8f04a38eabf52453"},
-    {file = "botocore-1.45.4.tar.gz", hash = "sha256:aec9f7552cdd05c7ff832e8610493568039c2bba76e2fcd99bf5bc65f2c55227"},
+    {file = "botocore-1.45.5-py3-none-any.whl", hash = "sha256:61c8dfd2c779b772305c3abb41f070424215eec602fb6ef2449ae5843982c3e4"},
+    {file = "botocore-1.45.5.tar.gz", hash = "sha256:7f9ce313e76d13cd78b6f32ad4de12e8e4e9d025f31c29df97dfd12ee688bda9"},
 ]
 
 [package.dependencies]
