@@ -18,12 +18,13 @@ from data_compaction_job.locking import TablePropertyLock
 
 logger = logging.getLogger(__name__)
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pyspark.sql import SparkSession
+
+
 # The platform gives the job this token in a private domain, to prove which domain it runs in.
 WORKLOAD_TOKEN_CONF = "spark.iomete.workload.token"
 WORKLOAD_TOKEN_HEADER = "X-Iomete-Workload-Token"
-
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from pyspark.sql import SparkSession
 
 
 class SqlCompaction:
