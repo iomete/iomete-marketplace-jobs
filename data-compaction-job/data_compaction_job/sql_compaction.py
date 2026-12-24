@@ -22,6 +22,11 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pyspark.sql import SparkSession
 
 
+# The platform gives the job this token in a private domain, to prove which domain it runs in.
+WORKLOAD_TOKEN_CONF = "spark.iomete.workload.token"
+WORKLOAD_TOKEN_HEADER = "X-Iomete-Workload-Token"
+
+
 class SqlCompaction:
     def __init__(self, spark: SparkSession, config: ApplicationConfig):
         self.spark = spark
@@ -240,7 +245,7 @@ class SqlCompaction:
 
     def __get_catalog(self):
         catalog = self.config.catalog
-        sql_client = SqlClient()
+        sql_client = SqlClient(self.spark.conf.get(WORKLOAD_TOKEN_CONF, None))
         available_catalogs = sql_client.catalogs()
         if catalog not in available_catalogs:
             logger.error(f"Catalog not found: {catalog}. Available catalogs: {available_catalogs}.")
@@ -280,7 +285,8 @@ class SqlCompaction:
 
 
 class SqlClient:
-    def __init__(self):
+    def __init__(self, workload_token=None):
+        self.workload_token = workload_token
         release_namespace = os.getenv("RELEASE_NAMESPACE", "iomete-system")
         cluster_domain = os.getenv("CLUSTER_DOMAIN", "cluster.local")
         in_cluster_default = f"http://iom-core.{release_namespace}.svc.{cluster_domain}"
@@ -290,8 +296,12 @@ class SqlClient:
         self.base_url = os.getenv("SQL_API_ENDPOINT") or os.getenv("IOMETE_WORKLOAD_CONTROL_PLANE_URL") or in_cluster_default
 
     def catalogs(self):
-        response = requests.get(f"{self.base_url}/api/internal/sql/schema/catalogs")
+        headers = {WORKLOAD_TOKEN_HEADER: self.workload_token} if self.workload_token else {}
+        # A redirect would copy the token to another host, so a request carrying it never follows one.
+        response = requests.get(f"{self.base_url}/api/internal/sql/schema/catalogs",
+                                headers=headers, allow_redirects=not headers)
         if response.status_code == 200:
             return set(response.json())
-        else:
-            response.raise_for_status()
+
+        response.raise_for_status()
+        raise Exception(f"Unexpected status from the catalog lookup: {response.status_code}")
