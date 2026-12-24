@@ -299,7 +299,7 @@ To restore an HDFS backup to S3, swap the storage types:
 
 1. In the IOMETE console, navigate to **Job Templates** and click **New Job Template**.
 2. Fill in the job form:
-   - **Docker Image:** `iomete.azurecr.io/iomete/iomete-lakehouse-backup:x.y.z`
+   - **Docker Image:** `iomete/iomete-lakehouse-backup:x.y.z`
    - **Main Application File:** `spark-internal`
    - **Main Class:** `com.iomete.backup.App`
    - **Arguments:** `/etc/configs/application.json`

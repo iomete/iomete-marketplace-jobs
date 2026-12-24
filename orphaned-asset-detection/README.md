@@ -61,7 +61,7 @@ pip install -e ".[dev]"
 pytest --capture=no --log-cli-level=DEBUG
 ```
 
-`make run` executes the driver locally (you will need real database credentials). `make docker-push` builds and publishes the multi-arch image that the template references.
+`make run` executes the driver locally (you will need real database credentials). `make docker-build` builds the image locally. Releases go through CI only, see the repo README.
 
 ---
 

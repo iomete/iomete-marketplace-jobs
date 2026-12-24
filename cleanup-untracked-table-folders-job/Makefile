@@ -1,4 +1,4 @@
-image := iomete.azurecr.io/iomete/cleanup-untracked-table-folders
+image := iometerelease.azurecr.io/iomete/cleanup-untracked-table-folders
 # Released by CI when VERSION changes on main, see the repo README.
 tag   := $(shell cut -d: -f2 VERSION)
 # Pass an image digest (repository@sha256:...) to reproduce a build exactly.

@@ -1,4 +1,4 @@
-image := iomete.azurecr.io/iomete/iomete-lakehouse-backup
+image := iometerelease.azurecr.io/iomete/iomete-lakehouse-backup
 # Released by CI when VERSION changes on main, see the repo README.
 tag   := $(shell cut -d: -f2 VERSION)
 

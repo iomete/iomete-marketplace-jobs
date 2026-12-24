@@ -2,6 +2,10 @@
 """Fails a PR whose job VERSION cannot be released: not image:1.2.15, a renamed image,
 not higher, or already published. A job is any folder with a VERSION file.
 
+New versions go to the license-gated registry, which needs a login that a fork PR cannot have.
+Every release is also tagged <image>/<version> here, so the tags say what has been published.
+The public registry is still asked, since it holds versions from before the tags.
+
 usage: check_versions.py <base-ref>
 """
 import glob
@@ -21,7 +25,12 @@ def git(*args: str) -> str:
 
 
 def published(name: str, version: str) -> bool:
-    """Asked anonymously, as a customer pulls. Anything but a found or missing tag fails the check."""
+    """Whether the version was released, by its git tag or in the public registry."""
+    return bool(git("tag", "--list", f"{name}/{version}")) or in_public_registry(name, version)
+
+
+def in_public_registry(name: str, version: str) -> bool:
+    """Asked anonymously. Anything but a found or missing tag fails the check."""
     registry, repo = "https://iomete.azurecr.io", f"iomete/{name}"
     with urllib.request.urlopen(f"{registry}/oauth2/token?service=iomete.azurecr.io&scope=repository:{repo}:pull") as r:
         token = json.load(r)["access_token"]
@@ -59,9 +68,8 @@ def problem(base: str, folder: str) -> str | None:
             return f"{folder}: VERSION renames the image from {old_image} to {image}"
         if [int(p) for p in version.split(".")] <= [int(p) for p in old_version.split(".")]:
             return f"{folder}: VERSION {version} is not higher than {old_version}"
-        # A job's first VERSION may name a version already shipped by hand.
-        if published(image, version):
-            return f"{folder}: {image}:{version} is already published, pick a new version"
+    if published(image, version):
+        return f"{folder}: {image}:{version} is already published, pick a new version"
     print(f"{image}: {before.partition(':')[2] or 'new'} -> {version}")
     return None
 
