@@ -2,9 +2,7 @@
 """Fails a PR whose job VERSION cannot be released: not image:1.2.15, a renamed image,
 not higher, or already published. A job is any folder with a VERSION file.
 
-New versions go to the license-gated registry, which needs a login that a fork PR cannot have.
-Every release is also tagged <image>/<version> here, so the tags say what has been published.
-The public registry is still asked, since it holds versions from before the tags.
+Published means a <image>/<version> git tag or a public image, since fork PRs cannot log in to the gated registry.
 
 usage: check_versions.py <base-ref>
 """
