@@ -177,9 +177,10 @@ class EventStreamWriter:
 
 
 class SparkSqlWriter:
-    """Today's path, for platforms without /compute/ingest or where the stats tables do not exist yet.
+    """The path for platforms without /compute/ingest, or where the stats tables do not exist yet.
 
-    It goes through Ranger as the running user. Remove it once the system database is closed to users (PLA-2372).
+    It goes through Ranger as the running user, so it works only where a data security policy lets that user create
+    and write the stats tables in spark_catalog.iomete_system_db.
     """
 
     def __init__(self, spark: SparkSession):
@@ -325,8 +326,8 @@ class StatsWriter:
             self.spark_sql_tables.add(table)
         written = f"{table} stats" if table else "stats"
         logger.warning(f"Writing {written} through Spark SQL instead of the event stream ({COMPUTE_INGEST_PATH}) "
-                       f"for the rest of the run: {reason}. This path stops working once the system database "
-                       f"is closed to users.")
+                       f"for the rest of the run: {reason}. This path needs a data security policy that lets the job's "
+                       f"user write to spark_catalog.iomete_system_db.")
 
 
 def create_stats_writer(spark: SparkSession) -> StatsWriter:
@@ -540,8 +541,8 @@ def init_emitter(spark: SparkSession, batch_size: int = StatsDefaults.BATCH_SIZE
     global _stats_batcher
     _stats_batcher = StatsBatcher(batch_size=batch_size, max_files_per_record=max_files_per_record)
     _stats_batcher.set_spark_session(spark)
-    # The platform does not create the stats tables (ADR-0032). The Spark SQL fallback creates them where the event
-    # stream answers 404, until the system database is closed to users; after that an admin creates them.
+    # The platform does not create the stats tables. Where the event stream answers 404, the Spark SQL fallback creates
+    # them if a policy lets the job's user; otherwise an admin creates them.
     _stats_batcher.writer = create_stats_writer(spark)
 
 
