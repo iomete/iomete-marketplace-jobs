@@ -327,7 +327,7 @@ class StatsWriter:
         written = f"{table} stats" if table else "stats"
         logger.warning(f"Writing {written} through Spark SQL instead of the event stream ({COMPUTE_INGEST_PATH}) "
                        f"for the rest of the run: {reason}. This path needs a data security policy that lets the job's "
-                       f"user write to spark_catalog.iomete_system_db.")
+                       f"user create and write the stats tables in {SYSTEM_DATABASE}.")
 
 
 def create_stats_writer(spark: SparkSession) -> StatsWriter:
