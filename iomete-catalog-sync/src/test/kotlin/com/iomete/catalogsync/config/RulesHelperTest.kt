@@ -1,5 +1,6 @@
 package com.iomete.catalogsync.config
 
+import com.iomete.catalogsync.CoreClient
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertDoesNotThrow
@@ -225,6 +226,38 @@ class RulesHelperTest {
         assertThrows<RuntimeException> {
             ignoreExcluded { throw RuntimeException("unexpected") }
         }
+    }
+
+    @Test
+    fun `includes every catalog when the names list is empty`() {
+        val inclusionRules = InclusionRules()
+        val catalog = CoreClient.CatalogDetails(name = "any_catalog", type = emptyList())
+
+        assertTrue(inclusionRules.includes(catalog))
+    }
+
+    @Test
+    fun `includes a listed catalog`() {
+        val inclusionRules = InclusionRules(catalogs = CatalogInclusionRule(names = listOf("first", "second")))
+        val catalog = CoreClient.CatalogDetails(name = "second", type = emptyList())
+
+        assertTrue(inclusionRules.includes(catalog))
+    }
+
+    @Test
+    fun `does not include a catalog that is not listed`() {
+        val inclusionRules = InclusionRules(catalogs = CatalogInclusionRule(names = listOf("wanted")))
+        val catalog = CoreClient.CatalogDetails(name = "other", type = emptyList())
+
+        assertFalse(inclusionRules.includes(catalog))
+    }
+
+    @Test
+    fun `inclusion is case-sensitive for names`() {
+        val inclusionRules = InclusionRules(catalogs = CatalogInclusionRule(names = listOf("wanted")))
+        val catalog = CoreClient.CatalogDetails(name = "Wanted", type = emptyList())
+
+        assertFalse(inclusionRules.includes(catalog))
     }
 
     @Test

@@ -1,5 +1,6 @@
 package com.iomete.catalogsync.config
 
+import com.iomete.catalogsync.CoreClient.CatalogDetails
 import com.iomete.catalogsync.metadata.MetadataScraper
 import com.iomete.catalogsync.sparkCatalogKey
 import org.slf4j.Logger
@@ -20,6 +21,9 @@ inline fun <T> ignoreExcluded(block: () -> T): T? =
 
 fun Map<String, Any?>.matchesAnyExclusion(exclusionRules: Map<String, String>): Boolean =
     exclusionRules.any { (key, value) -> this[key] == value }
+
+fun InclusionRules.includes(catalog: CatalogDetails): Boolean =
+    catalogs.names.isEmpty() || catalog.name in catalogs.names
 
 /**
  * Skips a catalog by name, or by a property in [sparkSettings], the settings the job opens it with. Spark holds a
