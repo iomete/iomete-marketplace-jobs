@@ -5,9 +5,9 @@ plugins {
     id("java")
     id("io.quarkus")
 
-    kotlin("jvm") version "2.4.21"
-    kotlin("plugin.allopen") version "2.4.21"
-    kotlin("plugin.jpa") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
+    kotlin("plugin.allopen") version "2.5.0"
+    kotlin("plugin.jpa") version "2.5.0"
 }
 
 allprojects {
@@ -48,7 +48,7 @@ allprojects {
         implementation("io.quarkus:quarkus-kotlin")
         implementation("io.quarkus:quarkus-rest-client")
         implementation("io.quarkus:quarkus-micrometer-registry-prometheus")
-        implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.23.0")
+        implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.23.1")
 
         // Apache Spark
         compileOnly("org.apache.spark:spark-sql_2.12:3.5.9")
@@ -56,7 +56,7 @@ allprojects {
 
         // Test dependencies
         testImplementation("io.quarkus:quarkus-junit5")
-        testImplementation("io.mockk:mockk:1.14.12")
+        testImplementation("io.mockk:mockk:1.14.13")
         testImplementation("org.apache.spark:spark-sql_2.12:3.5.9")
         testImplementation("org.apache.spark:spark-core_2.12:3.5.9")
         testImplementation("org.scala-lang:scala-library:2.12.21")
@@ -67,7 +67,7 @@ allprojects {
         implementation("org.apache.parquet:parquet-avro:1.18.2")
         implementation("org.apache.avro:avro:1.12.2")
         implementation("com.mysql:mysql-connector-j:8.4.0")
-        implementation("com.google.protobuf:protobuf-java:4.36.2")
+        implementation("com.google.protobuf:protobuf-java:4.37.1")
         implementation("org.apache.thrift:libthrift:0.25.0")
         implementation("io.quarkus:quarkus-core:3.38.3")
     }

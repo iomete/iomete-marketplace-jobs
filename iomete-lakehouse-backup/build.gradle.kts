@@ -3,7 +3,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.tasks.KotlinCompile
 
 plugins {
-    kotlin("jvm") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
     application
 }
 
@@ -58,7 +58,7 @@ testing {
                 implementation("org.apache.hadoop:hadoop-aws:$hadoopAwsVersion")
                 implementation("org.apache.hadoop:hadoop-minicluster:$hadoopAwsVersion")
                 implementation("org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:$icebergVersion")
-                runtimeOnly("org.mockito:mockito-core:5.24.0") // MiniDFSCluster uses Mockito internally
+                runtimeOnly("org.mockito:mockito-core:5.25.0") // MiniDFSCluster uses Mockito internally
                 implementation("org.testcontainers:junit-jupiter:1.21.4")
                 implementation("org.testcontainers:minio:1.21.4")
                 implementation("software.amazon.awssdk:s3:2.49.6")
@@ -80,7 +80,7 @@ testing {
 }
 
 dependencies {
-    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.23.0")
+    implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.23.1")
 
     implementation("org.slf4j:slf4j-api:2.0.20")
     runtimeOnly("org.apache.logging.log4j:log4j-slf4j2-impl:2.26.1")
@@ -90,7 +90,7 @@ dependencies {
     compileOnly("org.apache.spark:spark-sql_2.12:$sparkVersion")
     compileOnly("org.apache.hadoop:hadoop-aws:$hadoopAwsVersion")
 
-    testImplementation("io.mockk:mockk:1.14.12")
+    testImplementation("io.mockk:mockk:1.14.13")
     testImplementation("org.apache.spark:spark-sql_2.12:$sparkVersion")
     // Pin the shaded Hadoop client to the base image's version (overrides Spark's transitive 3.3.4).
     testImplementation("org.apache.hadoop:hadoop-client-api:$hadoopAwsVersion")

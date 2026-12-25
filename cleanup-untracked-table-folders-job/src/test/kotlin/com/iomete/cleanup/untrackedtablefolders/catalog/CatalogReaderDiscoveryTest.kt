@@ -14,12 +14,16 @@ import com.iomete.cleanup.untrackedtablefolders.storage.CatalogFileSystemProvide
 import io.mockk.every
 import io.mockk.mockk
 import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import org.apache.hadoop.conf.Configuration
 import org.apache.iceberg.CachingCatalog
 import org.apache.iceberg.Schema
 import org.apache.iceberg.catalog.Namespace
 import org.apache.iceberg.catalog.TableIdentifier
 import org.apache.iceberg.inmemory.InMemoryCatalog
+import org.apache.iceberg.rest.RESTCatalog
+import org.apache.iceberg.spark.SparkCatalog
 import org.apache.iceberg.types.Types
 import org.apache.spark.sql.SparkSession
 import org.junit.jupiter.api.AfterEach
@@ -30,6 +34,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
 import org.junit.jupiter.api.io.TempDir
+
+private const val EXTERNAL_TOKEN = "external-test-token"
 
 private const val MANAGED_URI = "http://iom-rest-catalog.iomete-system.svc.cluster.local/internal/catalogs/spark_catalog"
 
@@ -309,6 +315,76 @@ class CatalogReaderDiscoveryTest {
     }
 
     @Test
+    fun `the tables of a listed database are read without its location, and only from the stores that listed it`() {
+        val hms = hms()
+        hms.database("sales", "s3a://lake/wh/sales.db")
+        hms.table("sales", "orders", "s3a://lake/wh/sales.db/orders")
+        val server = server()
+        server.backend.createNamespace(Namespace.of("analytics"), mapOf("location" to "s3a://lake/wh/analytics"))
+        server.backend.buildTable(TableIdentifier.of("analytics", "clicks"), schema).withLocation("s3a://lake/wh/analytics/clicks").create()
+        val metastore = CountingSource(HmsSource(HmsCatalogReader("spark_catalog", hms.catalog, null)))
+        val rest = CountingSource(rest(server))
+        val service = service(sources = { listOf(metastore, rest) })
+
+        service.visibleDatabaseLocations("spark_catalog")
+        server.requests.clear()
+        val analytics = service.discoverTables("spark_catalog", "analytics")
+        val sales = service.discoverTables("spark_catalog", "sales")
+
+        assertEquals(listOf("s3a://lake/wh/analytics/clicks"), analytics.mapNotNull { it.location })
+        assertEquals(listOf("s3a://lake/wh/sales.db/orders"), sales.mapNotNull { it.location })
+        assertEquals(listOf(listOf("sales")), metastore.reads)
+        assertEquals(listOf(listOf("analytics")), rest.reads)
+        // The listing already gave each namespace's location, so it is not asked for again.
+        assertTrue(server.requests.none { it.path == "namespaces/analytics" || it.path == "namespaces/sales" }, server.requests.map { it.path }.toString())
+    }
+
+    @Test
+    fun `a store whose listing could hide a database is still asked for its tables`() {
+        val complete = CountingSource(FakeSource(namespaces = listOf(listOf("a"), listOf("a", "b")), database = namespaceRead(listOf("a", "b"))))
+        val partial =
+            CountingSource(
+                FakeSource(
+                    namespaces = listOf(listOf("a")),
+                    database = namespaceRead(listOf("a", "b"), OwnedLocation(listOf("a", "b", "t"), LocationRole.TABLE, "s3a://lake/wh/a/b/t")),
+                    listingGaps = listOf(ReadGap(listOf("a"), ReadGapKind.FAILED, "list_child_namespaces_failed")),
+                ),
+            )
+        val service = service(sources = { listOf(complete, partial) })
+
+        service.visibleDatabaseLocations("spark_catalog")
+        val tables = service.discoverTables("spark_catalog", "a.b")
+
+        assertEquals(listOf(listOf("a", "b")), partial.reads)
+        assertEquals(listOf("s3a://lake/wh/a/b/t"), tables.mapNotNull { it.location })
+    }
+
+    @Test
+    fun `a REST namespace dropped after the listing fails the table read instead of reading as empty`() {
+        val server = server()
+        server.backend.createNamespace(Namespace.of("analytics"), mapOf("location" to "s3a://lake/wh/analytics"))
+        val service = service(hms(), server)
+
+        service.visibleDatabaseLocations("spark_catalog")
+        server.backend.dropNamespace(Namespace.of("analytics"))
+
+        assertThrows<RuntimeException> { service.discoverTables("spark_catalog", "analytics") }
+    }
+
+    @Test
+    fun `a store asked about a database before its listing was read lists its databases once`() {
+        val hms = hms()
+        hms.database("sales", "s3a://lake/wh/sales.db")
+        val missing = CountingSource(FakeSource(namespaces = listOf(listOf("other")), database = null))
+        val service = service(sources = { listOf(HmsSource(HmsCatalogReader("spark_catalog", hms.catalog, null)), missing) })
+
+        service.discoverDatabase("spark_catalog", "sales")
+        service.discoverTables("spark_catalog", "sales")
+
+        assertEquals(1, missing.listings.get())
+    }
+
+    @Test
     fun `a metastore database without a location never takes the REST catalog's derived folder`() {
         val hms = hms()
         hms.database("sales", "")
@@ -390,6 +466,134 @@ class CatalogReaderDiscoveryTest {
         assertTrue(again.locations.any { it.role == LocationRole.WRITE_PATH && it.location == "s3a://lake/moved/orders" }, again.locations.toString())
     }
 
+    @Test
+    fun `an external REST catalog is read through Spark's own client, so its token is sent, and its cache is bypassed`() {
+        val server = externalServer()
+        server.backend.createNamespace(Namespace.of("sales"), mapOf("location" to "s3a://ext/sales"))
+        val table = server.backend.buildTable(TableIdentifier.of("sales", "orders"), schema).withLocation("s3a://ext/sales/orders").create()
+        val sparkClient = sparkCatalogClient(server, "view-endpoints-supported" to "true")
+        val service = externalService(server, sparkClient)
+
+        assertEquals(mapOf("sales" to "s3a://ext/sales"), service.visibleDatabaseLocations("ext"))
+        assertEquals(listOf("s3a://ext/sales/orders"), service.discoverDatabase("ext", "sales").fileTableLocations)
+        // A change after Spark's cache loaded the table is still seen.
+        sparkClient.loadTable(TableIdentifier.of("sales", "orders"))
+        table.updateProperties().set("write.data.path", "s3a://ext/moved/orders").commit()
+        assertTrue("s3a://ext/moved/orders" in service.discoverDatabase("ext", "sales").tables.single().writeLocations)
+
+        assertTrue(server.requests.isNotEmpty())
+        assertTrue(server.requests.all { it.authorization == "Bearer $EXTERNAL_TOKEN" }, server.requests.map { it.authorization }.toString())
+        assertNull(RestCatalogReader.clientProperties("ext", mapOf("type" to "rest", "uri" to server.uri)))
+    }
+
+    @Test
+    fun `an external REST catalog whose views can't be listed fails the database read`() {
+        val server = externalServer()
+        server.backend.createNamespace(Namespace.of("sales"), mapOf("location" to "s3a://ext/sales"))
+        val service = externalService(server, sparkCatalogClient(server))
+
+        val error = assertThrows<IllegalStateException> { service.discoverDatabase("ext", "sales") }
+        val tablesError = assertThrows<IllegalStateException> { service.discoverTables("ext", "sales") }
+
+        assertTrue("missing_namespace_listed_views" in error.message.orEmpty(), error.message)
+        assertTrue("missing_namespace_listed_views" in tablesError.message.orEmpty(), tablesError.message)
+    }
+
+    @Test
+    fun `an external REST namespace without a location is read as having no folder of its own`() {
+        val server = externalServer()
+        server.backend.createNamespace(Namespace.of("sales"))
+        val service = externalService(server, sparkCatalogClient(server, "view-endpoints-supported" to "true"))
+
+        assertEquals(mapOf("sales" to NO_DATABASE_FOLDER), service.visibleDatabaseLocations("ext"))
+    }
+
+    private fun externalServer(): TestRestCatalogServer {
+        val backend = InMemoryCatalog().apply { initialize("backend", mapOf("warehouse" to "s3a://ext")) }
+        return TestRestCatalogServer(backend, "ext", basePath = "/api/iceberg").also { closeables += it }
+    }
+
+    // The client SparkCatalog builds from the session's settings, with its table cache.
+    private fun sparkCatalogClient(
+        server: TestRestCatalogServer,
+        vararg extra: Pair<String, String>,
+    ): CachingCatalog {
+        val client =
+            RESTCatalog().apply {
+                setConf(Configuration())
+                initialize("ext", mapOf("uri" to server.uri, "token" to EXTERNAL_TOKEN) + extra)
+            }
+        closeables += client
+        return CachingCatalog.wrap(client) as CachingCatalog
+    }
+
+    private fun externalService(
+        server: TestRestCatalogServer,
+        sparkClient: CachingCatalog,
+    ): CatalogDiscoveryService {
+        sessionConf["spark.sql.catalog.ext"] = "org.apache.iceberg.spark.SparkCatalog"
+        sessionConf["spark.sql.catalog.ext.type"] = "rest"
+        sessionConf["spark.sql.catalog.ext.uri"] = server.uri
+        sessionConf["spark.sql.catalog.ext.token"] = EXTERNAL_TOKEN
+        val plugin = mockk<SparkCatalog> { every { icebergCatalog() } returns sparkClient }
+        val spark = mockk<SparkSession>()
+        every { spark.conf() } returns sessionConfigOf(sessionConf)
+        every { spark.sessionState().catalogManager().catalog("ext") } returns plugin
+        return CatalogDiscoveryService().apply {
+            sparkSessionProvider = mockk<SparkSessionProvider> { every { getOrCreate() } returns spark }
+            closeables += AutoCloseable { close() }
+        }
+    }
+
+    @Test
+    fun `only the metastore and managed REST catalogs count as seeing every table`() {
+        sessionConf["spark.sql.catalog.spark_catalog"] = "org.apache.iceberg.spark.SparkSessionCatalog"
+        sessionConf["spark.sql.catalog.spark_catalog.type"] = "rest"
+        sessionConf["spark.sql.catalog.spark_catalog.uri"] = MANAGED_URI
+        sparkCatalog("managed", "rest", "http://iom-core.iomete-system/internal/catalogs/managed")
+        sparkCatalog("ext", "rest", "http://unity.example/api/iceberg")
+        sparkCatalog("lake", "hive", "thrift://metastore:9083")
+        sparkCatalog("glue", "glue", null)
+        sessionConf["spark.sql.catalog.pg"] = "org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog"
+        sessionConf["spark.sql.catalog.custom"] = "com.example.CustomCatalog"
+        val service = service()
+
+        assertEquals(
+            listOf("custom", "ext", "glue", "lake", "missing"),
+            service.catalogsWithUnverifiedVisibility(listOf("spark_catalog", "managed", "ext", "lake", "glue", "pg", "custom", "missing")),
+        )
+    }
+
+    @Test
+    fun `when the session settings can't be read, no catalog counts as seeing every table`() {
+        val spark = mockk<SparkSession> { every { conf() } throws IllegalStateException("no session") }
+        val service = CatalogDiscoveryService().apply { sparkSessionProvider = mockk { every { getOrCreate() } returns spark } }
+
+        assertEquals(listOf("managed", "spark_catalog"), service.catalogsWithUnverifiedVisibility(listOf("spark_catalog", "managed")))
+    }
+
+    @Test
+    fun `only the metastore and REST clients are read from several threads, and an unreadable catalog never is`() {
+        val hms = hms()
+        val service = service(hms, server())
+        val fake = service(sources = { listOf(FakeSource(listOf(listOf("sales")))) })
+        val broken = service(sources = { throw UnsupportedCatalogException(it, "not supported") })
+
+        assertTrue(service.concurrentReadSafe("spark_catalog"))
+        assertFalse(fake.concurrentReadSafe("spark_catalog"))
+        assertFalse(broken.concurrentReadSafe("spark_catalog"))
+    }
+
+    private fun sparkCatalog(
+        name: String,
+        type: String,
+        uri: String?,
+    ) {
+        sessionConf["spark.sql.catalog.$name"] = "org.apache.iceberg.spark.SparkCatalog"
+        sessionConf["spark.sql.catalog.$name.type"] = type
+        uri?.let { sessionConf["spark.sql.catalog.$name.uri"] = it }
+    }
+
     private class FakeSource(
         private val namespaces: List<List<String>>,
         private val database: CatalogReadResult? = null,
@@ -402,6 +606,24 @@ class CatalogReaderDiscoveryTest {
 
         override fun readObject(name: List<String>) = CatalogReadResult("spark_catalog", emptyList(), emptyList(), emptyList(), gapsOnObject)
     }
+
+    private class CountingSource(
+        private val inner: CatalogSource,
+    ) : CatalogSource by inner {
+        val reads = CopyOnWriteArrayList<List<String>>()
+        val listings = AtomicInteger()
+
+        override fun readDatabases() = inner.readDatabases().also { listings.incrementAndGet() }
+
+        override fun readDatabase(levels: List<String>) = inner.readDatabase(levels).also { reads += levels }
+
+        override fun readDatabaseTables(levels: List<String>) = inner.readDatabaseTables(levels).also { reads += levels }
+    }
+
+    private fun namespaceRead(
+        levels: List<String>,
+        vararg locations: OwnedLocation,
+    ) = CatalogReadResult("spark_catalog", locations.toList(), emptyList(), emptyList(), emptyList(), listOf(levels))
 
     private fun read(vararg locations: OwnedLocation) =
         CatalogReadResult("spark_catalog", locations.toList(), emptyList(), emptyList(), emptyList(), listOf(listOf("sales")))

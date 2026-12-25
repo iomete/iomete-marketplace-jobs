@@ -37,7 +37,7 @@ class CleanupAuditDiagnosticDetailsBuilderTest {
             details["ownership_checks"],
         )
         assertEquals(
-            "other_database_tables,same_bucket_session_catalogs,final_recheck_before_deletion,other_bucket_session_catalogs," +
+            "other_database_tables,other_session_catalogs,final_recheck_before_deletion," +
                 "catalogs_outside_session,hidden_tables,nested_namespace_tables,files_outside_table_folders",
             details["ownership_not_checked"],
         )
@@ -110,7 +110,7 @@ class CleanupAuditDiagnosticDetailsBuilderTest {
                 "folder_not_attempted_paths_sample" to "s3a://bucket/db/orphan_b",
                 "folder_not_attempted_paths_truncated" to "false",
                 "deletion_stop_cause" to "snapshot_expired_during_deletion",
-                "ownership_snapshot_max_age_seconds" to "300",
+                "ownership_snapshot_max_age_seconds" to "1800",
                 "ownership_refresh_count" to "2",
             ),
             details,

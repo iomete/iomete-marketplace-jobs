@@ -110,27 +110,111 @@ class MultiRootPlanningFlowTest {
         }
     }
 
+    // Every visible table is in the folder without .db, and the catalog derives that folder. The database location is
+    // the database's own folder, so it is a cleanup root too, with no table of its own.
     @Test
-    fun `a root whose tables are all hidden from the job is reported and never deleted`() {
+    fun `the database folder is a cleanup root whose folders are held when every visible table is in the folder without db`() {
         folders(REST_ROOT, "t_rest", "orphan_rest")
-        folders(DATABASE_LOCATION, "hidden_hive_table")
+        folders(DATABASE_LOCATION, "orphan_db")
         val flow = flow(tables = listOf("$REST_ROOT/t_rest"), restNamespaceRoot = REST_ROOT)
 
         flow.run()
 
         val record = flow.auditRecords.single()
-        assertEquals(REST_ROOT, record.storageScanLocation)
-        assertFalse(flow.objectExists("$REST_ROOT/orphan_rest/part-0.parquet"))
-        assertTrue(flow.objectExists("$DATABASE_LOCATION/hidden_hive_table/part-0.parquet"))
-        assertTrue("$DATABASE_LOCATION=report_only:scanned:visible_tables=0" in rootLines(record))
-        assertEquals(listOf("$DATABASE_LOCATION/hidden_hive_table"), reportOnlyFolders(record))
+        assertEquals("SUCCESS", record.status)
+        assertEquals(listOf("$REST_ROOT/orphan_rest"), record.deletedFolders)
+        assertTrue(flow.objectExists("$DATABASE_LOCATION/orphan_db/part-0.parquet"))
+        assertTrue("$DATABASE_LOCATION=cleanup:scanned:visible_tables=0" in rootLines(record), rootLines(record).toString())
+        assertEquals("root_without_visible_table=1", record.diagnosticDetails["held_folder_counts"])
     }
 
     @Test
-    fun `a derived REST root with no visible table is reported and never deleted`() {
+    fun `the database folder is cleaned when every visible table is in the folder without db and the operator opts in`() {
+        folders(REST_ROOT, "t_rest", "orphan_rest")
+        folders(DATABASE_LOCATION, "orphan_db")
+        val flow = flow(tables = listOf("$REST_ROOT/t_rest"), restNamespaceRoot = REST_ROOT, cleanRootsWithoutVisibleTables = true)
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("SUCCESS", record.status)
+        assertEquals(REST_ROOT, record.storageScanLocation)
+        assertEquals(listOf("$DATABASE_LOCATION/orphan_db", "$REST_ROOT/orphan_rest"), record.deletedFolders.sorted())
+        assertTrue(flow.objectExists("$REST_ROOT/t_rest/part-0.parquet"))
+        assertEquals("used", record.diagnosticDetails["managed_root_status"])
+        assertTrue("$DATABASE_LOCATION=cleanup:scanned:visible_tables=0" in rootLines(record), rootLines(record).toString())
+        assertTrue(reportOnlyFolders(record).isEmpty())
+    }
+
+    // The case the old report-only rule guarded: a table the job cannot see. The database folder has no visible table,
+    // so its folders are held. With the operator's statement, plain Spark output is still held, as in any cleanup
+    // root, unless delete_plain_output_folders is on.
+    @Test
+    fun `a table hidden from the job in the database folder is held, not deleted`() {
+        folders(REST_ROOT, "t_rest")
+        putFolder(DATABASE_LOCATION)
+        putFolder("$DATABASE_LOCATION/hidden_hive_table", "part-00000-a.snappy.parquet", "_SUCCESS")
+        val flow = flow(tables = listOf("$REST_ROOT/t_rest"), restNamespaceRoot = REST_ROOT, realHolds = true)
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertTrue(flow.objectExists("$DATABASE_LOCATION/hidden_hive_table/part-00000-a.snappy.parquet"))
+        assertTrue(record.deletedFolders.isEmpty())
+        assertEquals("root_without_visible_table=1", record.diagnosticDetails["held_folder_counts"])
+    }
+
+    @Test
+    fun `a table hidden from the job in the database folder is held as plain output when the operator opts in`() {
+        folders(REST_ROOT, "t_rest")
+        putFolder(DATABASE_LOCATION)
+        putFolder("$DATABASE_LOCATION/hidden_hive_table", "part-00000-a.snappy.parquet", "_SUCCESS")
+        val flow =
+            flow(tables = listOf("$REST_ROOT/t_rest"), restNamespaceRoot = REST_ROOT, realHolds = true, cleanRootsWithoutVisibleTables = true)
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertTrue(flow.objectExists("$DATABASE_LOCATION/hidden_hive_table/part-00000-a.snappy.parquet"))
+        assertTrue(record.deletedFolders.isEmpty())
+        assertEquals("data_only_unknown_provenance=1", record.diagnosticDetails["held_folder_counts"])
+    }
+
+    @Test
+    fun `without a derived REST folder the database folder stays report-only when every table is in the other folder`() {
+        folders(REST_ROOT, "t_rest", "orphan_rest")
+        folders(DATABASE_LOCATION, "orphan_db")
+        val flow = flow(tables = listOf("$REST_ROOT/t_rest"), restNamespaceRoot = null)
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals(listOf("$REST_ROOT/orphan_rest"), record.deletedFolders)
+        assertTrue(flow.objectExists("$DATABASE_LOCATION/orphan_db/part-0.parquet"))
+        assertEquals("refused:rest_root_not_derived", record.diagnosticDetails["managed_root_status"])
+    }
+
+    @Test
+    fun `a derived REST root with no visible table is a cleanup root whose folders are held`() {
         folders(DATABASE_LOCATION, "t_hive", "orphan_hive")
-        folders(REST_ROOT, "hidden_iceberg_table")
+        folders(REST_ROOT, "orphan_rest")
         val flow = flow(tables = listOf("$DATABASE_LOCATION/t_hive"), restNamespaceRoot = REST_ROOT)
+
+        flow.run()
+
+        val record = flow.auditRecords.single()
+        assertEquals("SUCCESS", record.status)
+        assertFalse(flow.objectExists("$DATABASE_LOCATION/orphan_hive/part-0.parquet"))
+        assertTrue(flow.objectExists("$REST_ROOT/orphan_rest/part-0.parquet"))
+        assertEquals("used", record.diagnosticDetails["managed_root_status"])
+        assertEquals("root_without_visible_table=1", record.diagnosticDetails["held_folder_counts"])
+    }
+
+    @Test
+    fun `a derived REST root with no visible table is cleaned as the database's folder when the operator opts in`() {
+        folders(DATABASE_LOCATION, "t_hive", "orphan_hive")
+        folders(REST_ROOT, "orphan_rest")
+        val flow = flow(tables = listOf("$DATABASE_LOCATION/t_hive"), restNamespaceRoot = REST_ROOT, cleanRootsWithoutVisibleTables = true)
 
         flow.run()
 
@@ -138,8 +222,8 @@ class MultiRootPlanningFlowTest {
         assertEquals("SUCCESS", record.status)
         assertNull(record.statusReason)
         assertFalse(flow.objectExists("$DATABASE_LOCATION/orphan_hive/part-0.parquet"))
-        assertTrue(flow.objectExists("$REST_ROOT/hidden_iceberg_table/part-0.parquet"))
-        assertTrue("$REST_ROOT=report_only:scanned:visible_tables=0" in rootLines(record))
+        assertFalse(flow.objectExists("$REST_ROOT/orphan_rest/part-0.parquet"))
+        assertEquals("used", record.diagnosticDetails["managed_root_status"])
         assertEquals("complete", record.diagnosticDetails["scan_plan_coverage"])
     }
 
@@ -176,14 +260,14 @@ class MultiRootPlanningFlowTest {
         val record = flow.auditRecords.single()
         assertEquals(REST_ROOT, record.storageScanLocation)
         assertEquals("complete", record.diagnosticDetails["scan_plan_coverage"])
-        assertTrue("$DATABASE_LOCATION=report_only:scanned:visible_tables=0" in rootLines(record))
+        assertTrue("$DATABASE_LOCATION=cleanup:scanned:visible_tables=0" in rootLines(record), rootLines(record).toString())
         val summary = flow.summaryLines()
-        assertTrue("- $DATABASE_LOCATION  report_only  scanned, no folders  visible tables at any depth: 0" in summary)
+        assertTrue("- $DATABASE_LOCATION  cleanup  scanned, no folders  visible tables at any depth: 0" in summary, summary.toString())
         assertTrue("- $REST_ROOT  cleanup  scanned  visible tables at any depth: 1" in summary)
     }
 
     @Test
-    fun `a missing REST root is reported as absent`() {
+    fun `a missing REST root is an absent cleanup root and coverage stays complete`() {
         folders(DATABASE_LOCATION, "t_hive", "orphan_hive")
         val flow = flow(tables = listOf("$DATABASE_LOCATION/t_hive"), restNamespaceRoot = REST_ROOT)
 
@@ -191,7 +275,9 @@ class MultiRootPlanningFlowTest {
 
         val record = flow.auditRecords.single()
         assertEquals("SUCCESS", record.status)
-        assertTrue("$REST_ROOT=report_only:absent:visible_tables=0" in rootLines(record))
+        assertNull(record.statusReason)
+        assertEquals(listOf("$DATABASE_LOCATION/orphan_hive"), record.deletedFolders)
+        assertTrue("$REST_ROOT=cleanup:absent:visible_tables=0" in rootLines(record), rootLines(record).toString())
         assertEquals("derived", record.diagnosticDetails["rest_namespace_root"])
         assertEquals("complete", record.diagnosticDetails["scan_plan_coverage"])
     }
@@ -508,6 +594,8 @@ class MultiRootPlanningFlowTest {
         excludeDatabaseFolders: List<String> = emptyList(),
         approvedRoots: List<String> = emptyList(),
         warehouseRoots: List<String> = listOf(WAREHOUSE),
+        realHolds: Boolean = false,
+        cleanRootsWithoutVisibleTables: Boolean = false,
     ): CleanupFlowHarness {
         val flow =
             CleanupFlowHarness(
@@ -518,7 +606,9 @@ class MultiRootPlanningFlowTest {
                     dryRun = false,
                     deleteEnabled = true,
                     reportOnlyStorageRoots = if (approvedRoots.isEmpty()) emptyMap() else mapOf("sales" to approvedRoots),
+                    cleanRootsWithoutVisibleTables = cleanRootsWithoutVisibleTables,
                 ),
+                realStorageHolds = realHolds,
             )
         every { flow.catalogDiscoveryService.discoverDatabase(CATALOG, "sales") } returns
             DiscoveredDatabase(

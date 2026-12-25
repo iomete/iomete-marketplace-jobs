@@ -42,7 +42,13 @@ sealed interface AuditHistory {
         private val finalRows: List<AuditHistoryRow> =
             rows.filter { it.status != AUDIT_STATUS_INTENT }.sortedWith(compareByDescending(nullsLast()) { it.endTime })
 
-        private val intentRows: List<AuditHistoryRow> = rows.filter { it.status == AUDIT_STATUS_INTENT }
+        // A run whose final rows are all BLOCKED sent no delete for this database, so its intent row says nothing about
+        // the folders. A run with no final row, or any other status, keeps its intent, since a delete may have been sent.
+        private val runsThatSentNoDelete: Set<String> =
+            finalRows.filter { it.runId != null }.groupBy { it.runId!! }.filterValues { rows -> rows.all { it.status == AUDIT_STATUS_BLOCKED } }.keys
+
+        private val intentRows: List<AuditHistoryRow> =
+            rows.filter { it.status == AUDIT_STATUS_INTENT && it.runId !in runsThatSentNoDelete }
 
         override val newestRunId: String?
             get() = finalRows.firstOrNull()?.runId
@@ -60,15 +66,35 @@ sealed interface AuditHistory {
             window: Duration = CONFIRMATION_WINDOW,
         ): Boolean {
             val latestAllowedEnd = listingTime.minus(window)
-            finalRows.forEachIndexed { index, row ->
-                val endTime = row.endTime ?: return false
-                val deleted = row.deletedFolders ?: return false
-                val seen = row.candidateFingerprints ?: return false
+            return unbrokenChain(folder, fingerprint).any { (row, endTime) -> row.status == AUDIT_STATUS_SUCCESS && !endTime.isAfter(latestAllowedEnd) }
+        }
+
+        /**
+         * The end of the oldest SUCCESS row that [confirms] can reach for [folder] with [fingerprint], or null when none
+         * saw it. A run that lists the folder [CONFIRMATION_WINDOW] after it confirms it, if every run until then sees
+         * the folder unchanged. For the report only.
+         */
+        fun confirmationStart(
+            folder: String,
+            fingerprint: String,
+        ): Instant? = unbrokenChain(folder, fingerprint).filter { (row, _) -> row.status == AUDIT_STATUS_SUCCESS }.lastOrNull()?.second
+
+        // The final rows that saw the folder with this fingerprint and did not delete or mean to delete it, newest first,
+        // each named as prev_run_id by the row after it, with its end time. Ends at the first row that breaks that.
+        private fun unbrokenChain(
+            folder: String,
+            fingerprint: String,
+        ): List<Pair<AuditHistoryRow, Instant>> {
+            val chain = mutableListOf<Pair<AuditHistoryRow, Instant>>()
+            for ((index, row) in finalRows.withIndex()) {
+                val endTime = row.endTime ?: break
+                val deleted = row.deletedFolders ?: break
+                val seen = row.candidateFingerprints ?: break
                 if (row.runId == null || folder in deleted || seen[folder] != fingerprint) {
-                    return false
+                    break
                 }
                 if (index > 0 && finalRows[index - 1].prevRunId != row.runId) {
-                    return false
+                    break
                 }
                 val intendedSince =
                     intentRows.any { intent ->
@@ -76,19 +102,18 @@ sealed interface AuditHistory {
                         intentEnd == null || intent.candidateFolders == null || (!intentEnd.isBefore(endTime) && folder in intent.candidateFolders)
                     }
                 if (intendedSince) {
-                    return false
+                    break
                 }
-                if (row.status == AUDIT_STATUS_SUCCESS && !endTime.isAfter(latestAllowedEnd)) {
-                    return true
-                }
+                chain += row to endTime
             }
-            return false
+            return chain
         }
     }
 }
 
 const val AUDIT_STATUS_SUCCESS = "SUCCESS"
 const val AUDIT_STATUS_INTENT = "INTENT"
+const val AUDIT_STATUS_BLOCKED = "BLOCKED"
 
 /** The history could not be trusted, so nothing is confirmed. [message] names a cause, never a value read. */
 class AuditHistoryUnavailableException(message: String, cause: Throwable? = null) : RuntimeException(message, cause)

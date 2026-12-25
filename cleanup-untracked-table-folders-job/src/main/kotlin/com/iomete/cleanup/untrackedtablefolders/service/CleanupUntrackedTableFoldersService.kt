@@ -9,14 +9,20 @@ import com.iomete.cleanup.untrackedtablefolders.candidate.HeldFolders
 import com.iomete.cleanup.untrackedtablefolders.candidate.LiveIcebergTable
 import com.iomete.cleanup.untrackedtablefolders.candidate.LiveIcebergTables
 import com.iomete.cleanup.untrackedtablefolders.candidate.StorageHoldChecker
+import com.iomete.cleanup.untrackedtablefolders.candidate.StorageHoldReason
 import com.iomete.cleanup.untrackedtablefolders.candidate.StorageHolds
 import com.iomete.cleanup.untrackedtablefolders.candidate.StorageFolderReconciliation
 import com.iomete.cleanup.untrackedtablefolders.candidate.TooManyFoldersToInspectException
 import com.iomete.cleanup.untrackedtablefolders.candidate.UntrackedFolderCandidateDetector
+import com.iomete.cleanup.untrackedtablefolders.catalog.CATALOG_READ_PARALLELISM
+import com.iomete.cleanup.untrackedtablefolders.catalog.CatalogReadPool
 import com.iomete.cleanup.untrackedtablefolders.catalog.DatabaseNotFoundException
+import com.iomete.cleanup.untrackedtablefolders.catalog.ReadProgress
+import com.iomete.cleanup.untrackedtablefolders.catalog.ReadTimings
 import com.iomete.cleanup.untrackedtablefolders.catalog.CatalogDiscoveryService
 import com.iomete.cleanup.untrackedtablefolders.catalog.DiscoveredDatabase
 import com.iomete.cleanup.untrackedtablefolders.catalog.DiscoveredTable
+import com.iomete.cleanup.untrackedtablefolders.catalog.NO_DATABASE_FOLDER
 import com.iomete.cleanup.untrackedtablefolders.config.ApplicationConfig
 import com.iomete.cleanup.untrackedtablefolders.config.DELETION_MIN_AGE_HOURS
 import com.iomete.cleanup.untrackedtablefolders.logging.CleanupSummary
@@ -37,7 +43,9 @@ import com.iomete.cleanup.untrackedtablefolders.storage.ExcludePathResolver
 import com.iomete.cleanup.untrackedtablefolders.storage.FenceKeepReason
 import com.iomete.cleanup.untrackedtablefolders.storage.FenceStopCause
 import com.iomete.cleanup.untrackedtablefolders.storage.ObjectStorageDiscoveryService
+import com.iomete.cleanup.untrackedtablefolders.storage.OTHER_STORAGE_REUSE_MAX_AGE
 import com.iomete.cleanup.untrackedtablefolders.storage.OtherStorageRecheck
+import com.iomete.cleanup.untrackedtablefolders.storage.Ticker
 import com.iomete.cleanup.untrackedtablefolders.storage.PartialDeletionException
 import com.iomete.cleanup.untrackedtablefolders.storage.ScanPlanReport
 import com.iomete.cleanup.untrackedtablefolders.storage.ScanRootOutcome
@@ -47,12 +55,15 @@ import com.iomete.cleanup.untrackedtablefolders.storage.StorageScanLocationPlann
 import com.iomete.cleanup.untrackedtablefolders.storage.StorageScanLocationResolver
 import com.iomete.cleanup.untrackedtablefolders.storage.UnsafeScanRootException
 import com.iomete.cleanup.untrackedtablefolders.storage.UnsafeScanRootReason
+import com.iomete.cleanup.untrackedtablefolders.storage.MANAGED_ROOT_USED
 import com.iomete.cleanup.untrackedtablefolders.storage.managedRootRefused
+import jakarta.annotation.PreDestroy
 import jakarta.enterprise.context.ApplicationScoped
 import jakarta.inject.Inject
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 @ApplicationScoped
 class CleanupUntrackedTableFoldersService {
@@ -73,10 +84,37 @@ class CleanupUntrackedTableFoldersService {
     @Inject lateinit var reportOnlyRootScanner: ReportOnlyRootScanner
     @Inject lateinit var storageHoldChecker: StorageHoldChecker
 
+    /** How recent a read of other storage must be for the deletion fence to reuse it. Zero turns reuse off. */
+    var otherStorageReuseMaxAge: Duration = OTHER_STORAGE_REUSE_MAX_AGE
+
+    // Reads the tables of other databases. Results are used in database order, on the calling thread.
+    private val otherTablesPool = CatalogReadPool(CATALOG_READ_PARALLELISM, "other-tables")
+
+    @PreDestroy
+    fun close() = otherTablesPool.close()
+
     fun run() {
 
         logger.info("Loaded cleanup config: $config")
         config.ageFloorWarning()?.let { logger.warn(it) }
+        if (config.assumeCompleteCatalogs.isNotEmpty()) {
+            logger.warn(
+                "assume_complete_catalogs=${config.assumeCompleteCatalogs.sorted()}: the operator states these catalogs show every table " +
+                    "that could store files in the cleanup roots. They are still read in full, but no longer hold folders as catalog_visibility_unverified."
+            )
+        }
+        if (config.cleanRootsWithoutVisibleTables) {
+            logger.warn(
+                "clean_roots_without_visible_tables=true: a database folder that no visible table is stored in is cleaned like the other. " +
+                    "A table stored there by a catalog outside the job's Spark session is not protected."
+            )
+        }
+        if (config.deletePlainOutputFolders) {
+            logger.warn(
+                "delete_plain_output_folders=true: folders of only plain Spark output and no table metadata can be deleted after the other " +
+                    "checks and the 72-hour confirmation. A dataset written and read by path under a cleanup root is not protected."
+            )
+        }
         if (config.dryRun && config.olderThanHours < DELETION_MIN_AGE_HOURS) {
             logger.info(
                 "Dry run uses older_than_hours=${config.olderThanHours} as configured. Deletion mode uses at least " +
@@ -89,7 +127,7 @@ class CleanupUntrackedTableFoldersService {
         cleanupAuditTableService.ensureAuditTableExists()
 
         var auditFailure: Throwable? = null
-        val otherStorageIndex = OtherStorageIndex(catalogDiscoveryService)
+        val otherStorageIndex = OtherStorageIndex(catalogDiscoveryService, otherTablesPool, candidateDeletionGate.ticker)
 
         fun recordAudit(
             database: String,
@@ -365,9 +403,26 @@ class CleanupUntrackedTableFoldersService {
 
                     scanPlanForAudit = scanPlan
 
-                    // Without a visible table under it, a cleanup root gives nothing to check ownership against.
+                    // Without a visible table under it, a cleanup root gives nothing to check ownership against. The two
+                    // folders of one database are checked as a pair: they are both cleanup roots only when the database
+                    // location and the managed REST catalog place this database there (StorageScanLocationResolver
+                    // .cleanupRoots), so a visible table in either proves the catalog read sees this database, and the
+                    // database is not blocked. The folders of the one without a table of its own are still held, unless
+                    // the operator states no catalog outside the session stores tables there. A root listed alone needs
+                    // its own table.
+                    val rootHoldsTable = { root: String -> fileTableLocations.any { StoragePathUtils.isSameOrChildLocation(it, root) } }
                     val cleanupRootHasVisibleTable =
-                        listedRootLocations.all { root -> fileTableLocations.any { StoragePathUtils.isSameOrChildLocation(it, root) } }
+                        if (cleanupRoots.managedRootStatus == MANAGED_ROOT_USED) {
+                            listedRootLocations.any(rootHoldsTable)
+                        } else {
+                            listedRootLocations.all(rootHoldsTable)
+                        }
+                    val rootsWithoutVisibleTable =
+                        if (cleanupRoots.managedRootStatus == MANAGED_ROOT_USED && !config.cleanRootsWithoutVisibleTables) {
+                            listedRootLocations.filterNot(rootHoldsTable)
+                        } else {
+                            emptyList()
+                        }
 
                     val effectiveExcludedPaths =
                         listedRootLocations
@@ -392,27 +447,6 @@ class CleanupUntrackedTableFoldersService {
 
                     val storageFolderPaths = storageFolders.map { it.path }.sorted()
 
-                    // Other storage is checked under every listed root that has folders. A check that fails under one
-                    // root blocks deletion in all of them.
-                    val checkedRoots = listedRoots.filter { it.folders.isNotEmpty() }.map { it.location }
-                    val otherStorageReads = DatabaseOtherStorageReads(otherStorageIndex)
-                    val unreadableOtherDatabaseStorage = mutableListOf<String>()
-
-                    // Null when the storage of other databases cannot be established under any cleanup root.
-                    val otherDatabaseStorage =
-                        pathsUnderEachRoot(checkedRoots) { root ->
-                            otherDatabaseStorage(
-                                catalog = discoveredDatabase.catalog,
-                                database = discoveredDatabase.database,
-                                cleanupRoot = root,
-                                databaseLocations = otherStorageReads.databaseLocations(discoveredDatabase.catalog),
-                                unreadable = unreadableOtherDatabaseStorage,
-                            )
-                        }
-                    otherDatabaseStorage.orEmpty().forEach { location ->
-                        logger.warn("Protecting storage of another database under storage scan location=${listedRootLocations.joinToString()}: $location")
-                    }
-
                     // A known location strictly inside a scan root covers at most one listed folder. A broader one would
                     // hide every folder, so it is not used for matching.
                     val (matchableKnownLocations, ignoredKnownLocations) =
@@ -434,6 +468,54 @@ class CleanupUntrackedTableFoldersService {
                     val ownTableStorage =
                         discoveredDatabase.tables.flatMap { listOfNotNull(it.location) + it.writeLocations } + matchableKnownLocations +
                             discoveredDatabase.tables.flatMap { table -> listedRootLocations.flatMap { root -> table.unqualifiedPathsIn(root) } }
+
+                    // Other storage is checked under every listed root that has folders. A check that fails under one
+                    // root blocks deletion in all of them.
+                    val checkedRoots = listedRoots.filter { it.folders.isNotEmpty() }.map { it.location }
+                    val otherStorageReads = DatabaseOtherStorageReads(otherStorageIndex)
+                    val unreadableOtherDatabaseStorage = mutableListOf<String>()
+
+                    // A folder that this database's tables and the exclusions leave unowned needs the tables of every
+                    // session catalog, so a catalog that can't be read blocks deletion. Its database list and the probe
+                    // of its server take seconds, and later reads reuse the list, so they run before the database list
+                    // of this catalog, which can take minutes.
+                    val unreadableOtherCatalog =
+                        if (
+                            untrackedFolderCandidateDetector
+                                .unmatchedFolders(
+                                    storageFolders = storageFolders,
+                                    activeTableLocations = ownTableStorage,
+                                    excludedPaths = effectiveExcludedPaths,
+                                    stage = "the check for folders that other storage could use",
+                                ).isNotEmpty()
+                        ) {
+                            unreadableOtherCatalog(discoveredDatabase.catalog, otherStorageReads)
+                        } else {
+                            null
+                        }
+
+                    // Null when the storage of other databases cannot be established under any cleanup root.
+                    val otherDatabaseStorage =
+                        if (unreadableOtherCatalog != null) {
+                            logger.warn(
+                                "Not reading the other databases of catalog=${discoveredDatabase.catalog} for database=${discoveredDatabase.database}, " +
+                                    "because another catalog of the Spark session can't be read, which blocks deletion: $unreadableOtherCatalog"
+                            )
+                            unreadableOtherDatabaseStorage.unknown(unreadableOtherCatalog)
+                        } else {
+                            pathsUnderEachRoot(checkedRoots) { root ->
+                                otherDatabaseStorage(
+                                    catalog = discoveredDatabase.catalog,
+                                    database = discoveredDatabase.database,
+                                    cleanupRoot = root,
+                                    databaseLocations = otherStorageReads.databaseLocations(discoveredDatabase.catalog),
+                                    unreadable = unreadableOtherDatabaseStorage,
+                                )
+                            }
+                        }
+                    otherDatabaseStorage.orEmpty().forEach { location ->
+                        logger.warn("Protecting storage of another database under storage scan location=${listedRootLocations.joinToString()}: $location")
+                    }
 
                     // Reading other tables describes every table the job can see, so it is skipped when no folder is
                     // left for them to protect, or when unknown storage of other databases already blocks deletion.
@@ -554,25 +636,40 @@ class CleanupUntrackedTableFoldersService {
                                 discoveredDatabase.tables.mapNotNull { table -> table.iceberg?.let { LiveIcebergTable(table.catalog, it) } } +
                                     otherTableStorage.liveIceberg,
                             complete =
-                                unresolvedTableNames.isEmpty() && otherTablesNeeded && otherTableStorage.blockReason == null &&
-                                    otherTableStorage.skippedCatalogs.isEmpty(),
+                                unresolvedTableNames.isEmpty() && otherTablesNeeded && otherTableStorage.blockReason == null,
+                            // Without an unowned folder there is nothing to hold.
+                            unverifiedCatalogs =
+                                if (otherTablesNeeded) {
+                                    catalogDiscoveryService
+                                        .catalogsWithUnverifiedVisibility(
+                                            listOf(discoveredDatabase.catalog) + catalogDiscoveryService.sessionCatalogWarehouses().keys,
+                                        ).filter { it !in config.assumeCompleteCatalogs }
+                                } else {
+                                    emptyList()
+                                },
                         )
                     val history =
                         storageHoldChecker.readHistory(discoveredDatabase.catalog, discoveredDatabase.database, candidateFolderStatistics, listingTime)
                     val storageHolds =
                         if (reconciliation is StorageFolderReconciliation.DeletionEligible) {
+                            val (inRootsWithoutTable, checkedFolders) =
+                                reconciliation.folders.map { it.path }.sorted().partition { path ->
+                                    rootsWithoutVisibleTable.any { StoragePathUtils.isSameOrChildLocation(path, it) }
+                                }
                             storageHoldChecker.check(
                                 catalog = discoveredDatabase.catalog,
                                 database = discoveredDatabase.database,
-                                eligibleFolders = reconciliation.folders.map { it.path }.sorted(),
+                                eligibleFolders = checkedFolders,
                                 statistics = candidateFolderStatistics,
                                 history = history,
                                 listingTime = listingTime,
                                 live = liveIcebergTables,
-                            )
+                                deletePlainOutput = config.deletePlainOutputFolders,
+                            ).plus(StorageHoldReason.ROOT_WITHOUT_VISIBLE_TABLE, inRootsWithoutTable)
                         } else {
                             StorageHolds(emptyMap(), history)
                         }
+                    ReadTimings.log("the storage checks of catalog=${discoveredDatabase.catalog}, database=${discoveredDatabase.database}", slowestDatabases = 0)
                     storageHolds.pathsByReason.forEach { (reason, paths) ->
                         logger.info(
                             "Holding ${paths.size} folder(s) by storage check ${reason.code} for catalog=${discoveredDatabase.catalog}, database=${discoveredDatabase.database}: $paths"
@@ -664,8 +761,9 @@ class CleanupUntrackedTableFoldersService {
                     val blockBeforeDeletion = firstBlockReason ?: intentBlockReason
 
                     // The first read of other databases and catalogs is shared by the whole run, so another database can
-                    // claim a candidate folder before this one deletes. The deletion fence reads it again, unshared,
-                    // before the first delete, and again before a folder once that read is older than the snapshot limit.
+                    // claim a candidate folder before this one deletes. The deletion fence reads it again before the
+                    // first delete, reusing only reads that started at most OTHER_STORAGE_REUSE_MAX_AGE ago, and again,
+                    // with nothing reused, before a folder once that read is older than the snapshot limit.
                     val rechecks = mutableListOf<OtherTableStorage>()
 
                     fun ownershipChecksAfterRechecks(): OwnershipChecks =
@@ -691,6 +789,8 @@ class CleanupUntrackedTableFoldersService {
                                         "${(rechecks.lastOrNull() ?: otherTableStorage).unresolvedTables}."
                                 DeletionBlockReason.DELETION_INTENT_NOT_RECORDED ->
                                     "the deletion intent row could not be written or read back."
+                                DeletionBlockReason.DELETION_STOPPED_BEFORE_FIRST_DELETE ->
+                                    "the check right before the first delete stopped, and no delete was sent."
                             }
                         logger.warn(
                             "Not deleting any folder for catalog=${discoveredDatabase.catalog}, database=${discoveredDatabase.database}$stage: $detail"
@@ -712,6 +812,23 @@ class CleanupUntrackedTableFoldersService {
                                     )
                                     CandidateDeletionResult()
                                 } else {
+                                    // A dry run, or nothing left to delete, returns from the gate before any fence read.
+                                    val deletesFolders = !config.dryRun && deletableReconciliation!!.folders.isNotEmpty()
+                                    val recentOtherStorage =
+                                        if (otherStorageReuseMaxAge.isZero || otherStorageReuseMaxAge.isNegative) {
+                                            null
+                                        } else {
+                                            otherStorageIndex.snapshot(notBefore = candidateDeletionGate.ticker.nanos() - otherStorageReuseMaxAge.toNanos())
+                                        }
+                                    recentOtherStorage?.oldestReadStartedAt?.takeIf { deletesFolders }?.let { oldest ->
+                                        logger.info(
+                                            "Deletion check for catalog=${discoveredDatabase.catalog}, database=${discoveredDatabase.database} reuses " +
+                                                "${recentOtherStorage.databaseLocations.size} database list(s) and ${recentOtherStorage.tables.size} table list(s) " +
+                                                "of other storage, the oldest read ${(candidateDeletionGate.ticker.nanos() - oldest) / 1_000_000_000} s ago; " +
+                                                "this database's tables are read again"
+                                        )
+                                    }
+                                    val firstFenceRead = AtomicBoolean(true)
                                     try {
                                         candidateDeletionGate.deleteCandidates(
                                             catalog = discoveredDatabase.catalog,
@@ -724,7 +841,10 @@ class CleanupUntrackedTableFoldersService {
                                                     cutoffTimeMillis = cutoffTimeMillis,
                                                 ) {
                                                     // Runs on the gate's worker thread and may outlive its wait, so the read is
-                                                    // recorded only when the gate accepts it.
+                                                    // recorded, and its reads shared, only when the gate accepts it. The first
+                                                    // read reuses the recent run-wide reads, copied on this thread beforehand.
+                                                    val reused = if (firstFenceRead.getAndSet(false)) recentOtherStorage else null
+                                                    val index = OtherStorageIndex(catalogDiscoveryService, otherTablesPool, candidateDeletionGate.ticker, reused)
                                                     val read =
                                                         finalOtherStorageCheck(
                                                             discoveredDatabase = discoveredDatabase,
@@ -732,8 +852,18 @@ class CleanupUntrackedTableFoldersService {
                                                             firstReadPaths =
                                                                 otherDatabaseStorage.orEmpty() + otherTableStorage.paths.orEmpty() +
                                                                     rechecks.flatMap { it.paths.orEmpty() },
+                                                            reused = reused,
+                                                            index = index,
                                                         )
-                                                    OtherStorageRecheck(read.paths, read.unresolvedTables) { rechecks += read }
+                                                    OtherStorageRecheck(
+                                                        read.paths,
+                                                        read.unresolvedTables,
+                                                        onAccepted = {
+                                                            rechecks += read
+                                                            otherStorageIndex.absorb(index.snapshot())
+                                                        },
+                                                        reusedReadStartedAt = reused?.oldestReadStartedAt,
+                                                    )
                                                 },
                                         ).let { it.copy(fence = it.fence.copy(ownershipRefreshCount = (rechecks.size - 1).coerceAtLeast(0))) }
                                     } catch (th: PartialDeletionException) {
@@ -780,6 +910,12 @@ class CleanupUntrackedTableFoldersService {
                                         return@forEach
                                     } finally {
                                         ownershipChecksForAudit = ownershipChecksAfterRechecks()
+                                        if (deletesFolders) {
+                                            ReadTimings.log(
+                                                "the deletion of catalog=${discoveredDatabase.catalog}, database=${discoveredDatabase.database}",
+                                                slowestDatabases = 0,
+                                            )
+                                        }
                                     }
                                 }
 
@@ -790,18 +926,27 @@ class CleanupUntrackedTableFoldersService {
                     val deletedFolders = deletionResult.deletedPaths
                     val fenceStop = deletionResult.fence.stop
 
-                    // Unknown other storage at a recheck before anything was deleted blocks the database as it would
-                    // at the first read. Any other stop with nothing deleted fails it as before.
-                    val blockedAtRecheck =
-                        rechecks.lastOrNull()?.blockReason?.takeIf {
-                            fenceStop != null && fenceStop.cause == FenceStopCause.OTHER_STORAGE_INCOMPLETE && fenceStop.error == null &&
-                                !deletionResult.deletedAnything
-                        }
-                    if (fenceStop != null && !deletionResult.deletedAnything && blockedAtRecheck == null) {
+                    // A stop before any delete was sent blocks the database, so the row keeps what was inspected and the
+                    // confirmation of earlier runs: nothing changed in storage. Unknown other storage keeps the reason
+                    // it would have at the first read. Every BLOCKED row means no delete was sent for the database in that
+                    // run, which lets the next runs ignore its intent row (AuditHistory).
+                    if (fenceStop != null && !deletionResult.deletedAnything) {
                         (fenceStop.error as? DatabaseNotFoundException)?.let { throw it }
-                        throw IllegalStateException(fenceStop.message, fenceStop.error)
                     }
-                    blockedAtRecheck?.let { logDeletionBlocked(it, stage = " at the recheck before deletion") }
+                    val blockedAtRecheck =
+                        if (fenceStop != null && !deletionResult.deletedAnything) {
+                            rechecks.lastOrNull()?.blockReason?.takeIf { fenceStop.cause == FenceStopCause.OTHER_STORAGE_INCOMPLETE && fenceStop.error == null }
+                                ?: DeletionBlockReason.DELETION_STOPPED_BEFORE_FIRST_DELETE
+                        } else {
+                            null
+                        }
+                    blockedAtRecheck?.let {
+                        logger.warn(
+                            "The check before the first delete stopped for catalog=${discoveredDatabase.catalog}, database=${discoveredDatabase.database}: ${fenceStop?.message}",
+                            fenceStop?.error,
+                        )
+                        logDeletionBlocked(it, stage = " at the recheck before deletion")
+                    }
 
                     if (fenceStop != null && blockedAtRecheck == null) {
                         logger.error(
@@ -1115,6 +1260,10 @@ class CleanupUntrackedTableFoldersService {
                     if (location == null) {
                         return unreadable.unknown("catalog=$catalog, database=$otherDatabase: the location could not be read")
                     }
+                    // Read, with no folder of its own. Its tables are read one by one and protect their own folders.
+                    if (location == NO_DATABASE_FOLDER) {
+                        return@flatMap emptyList()
+                    }
                     // A location without scheme and bucket is that path in any bucket, so it is placed in the root's.
                     val placedLocation =
                         StoragePathUtils.inBucketOf(location, root)
@@ -1161,6 +1310,34 @@ class CleanupUntrackedTableFoldersService {
         }
     }
 
+    // The first other catalog of the session whose tables can't be read, as the reason; null when none is known yet.
+    // A catalog that lists no database has no tables to read, so it is not probed. A failure to list the session's
+    // catalogs is left to the full read.
+    private fun unreadableOtherCatalog(
+        catalog: String,
+        reads: OtherStorageReads,
+    ): String? {
+        val otherCatalogs = runCatching { catalogDiscoveryService.sessionCatalogWarehouses().keys.filter { it != catalog } }.getOrElse { return null }
+        otherCatalogs.forEach { other ->
+            val databases =
+                reads.databaseLocations(other).getOrElse { error ->
+                    logger.warn("Could not read the database list of catalog=$other", error)
+                    return "catalog=$other: the database list could not be read (${rootCauseName(error)})"
+                }
+            if (databases.isNotEmpty()) {
+                val gaps =
+                    runCatching { catalogDiscoveryService.missingNamespaceGaps(other) }.getOrElse { error ->
+                        logger.warn("Could not check how catalog=$other answers a namespace that does not exist", error)
+                        return "catalog=$other: the tables could not be read (${rootCauseName(error)})"
+                    }
+                if (gaps != null) {
+                    return "catalog=$other: a namespace that does not exist was not reported missing, so its tables can't be shown complete ($gaps)"
+                }
+            }
+        }
+        return null
+    }
+
     // The listing shows how the catalog treats letter case: an exact name is this database; otherwise one entry that
     // differs only in case is this database as the catalog normalized it. More than one is ambiguous, which gives null.
     private fun otherDatabases(
@@ -1178,10 +1355,10 @@ class CleanupUntrackedTableFoldersService {
         return databases - setOfNotNull(ownName)
     }
 
-    // Any table of another database, or of another session catalog with a warehouse in the cleanup root's bucket, can
-    // be stored in the root after a rename, a register or an explicit location. A warehouse without a bucket, or no
-    // warehouse in the session, could be that bucket, so those catalogs are read too. A table with unknown storage
-    // could be anywhere. Tables hidden from the job and catalogs outside its session are not seen.
+    // Any table of another database, or of any other session catalog, can be stored in the root after a rename, a
+    // register or an explicit location, whatever bucket its warehouse is in. So every session catalog is read, and a
+    // failure in any of them leaves the storage unknown. A table with unknown storage could be anywhere. Tables hidden
+    // from the job and catalogs outside its session are not seen.
     private fun otherTableStorage(
         discoveredDatabase: DiscoveredDatabase,
         cleanupRoot: String,
@@ -1191,20 +1368,7 @@ class CleanupUntrackedTableFoldersService {
         var reading = "the catalogs of the Spark session"
         try {
             val root = StoragePathUtils.normalizeLocation(cleanupRoot)
-            val sessionCatalogs = catalogDiscoveryService.sessionCatalogWarehouses()
-            val otherCatalogs =
-                sessionCatalogs.filter { (catalog, warehouses) ->
-                    catalog != discoveredDatabase.catalog &&
-                        (warehouses.isEmpty() || warehouses.any { !StoragePathUtils.isQualifiedLocation(it) || StoragePathUtils.isSameBucket(it, root) })
-                }
-            // Their tables can still point into this root, so the live tables read for the root are not all of them.
-            val skippedCatalogs = (sessionCatalogs.keys - discoveredDatabase.catalog - otherCatalogs.keys).sorted()
-            if (skippedCatalogs.isNotEmpty()) {
-                logger.info(
-                    "Not reading ${skippedCatalogs.size} catalog(s) with a warehouse in another bucket for cleanup root=$cleanupRoot: " +
-                        "${skippedCatalogs.joinToString()}. Folders that pass every other check are held as live_tables_incomplete."
-                )
-            }
+            val otherCatalogs = catalogDiscoveryService.sessionCatalogWarehouses().filterKeys { it != discoveredDatabase.catalog }
             if (otherCatalogs.isNotEmpty()) {
                 logger.info(
                     "Reading ${otherCatalogs.size} other catalog(s) of the Spark session for cleanup root=$cleanupRoot: " +
@@ -1221,21 +1385,30 @@ class CleanupUntrackedTableFoldersService {
                     ?: return OtherTableStorage(null, emptyList(), unreadable)
             }
 
-            val tables =
-                (mapOf(discoveredDatabase.catalog to discoveredDatabase.database) + otherCatalogs.mapValues { null })
+            // Other catalogs first: they are smaller, and a failure there stops the reads before the larger catalog.
+            val databases =
+                (otherCatalogs.keys.map { it to null } + (discoveredDatabase.catalog to discoveredDatabase.database))
                     .flatMap { (catalog, database) ->
                         reading = "catalog=$catalog: the database list"
-                        val databases = otherDatabases(reads.databaseLocations(catalog).getOrThrow().keys, database)
+                        val names = otherDatabases(reads.databaseLocations(catalog).getOrThrow().keys, database)
                             ?: return OtherTableStorage(
                                 null,
                                 emptyList(),
                                 listOf("catalog=$catalog: more than one database matches $database by letter case"),
                             )
-                        databases.flatMap { otherDatabase ->
-                            reading = "catalog=$catalog, database=$otherDatabase: the tables"
-                            reads.tables(catalog, otherDatabase).getOrThrow()
-                        }
+                        names.map { catalog to it }
                     }
+            reading = "the tables of other databases"
+            logger.info("Reading the tables of ${databases.size} other database(s) for cleanup root=$cleanupRoot")
+            val tableReads = databases.zip(reads.tables(databases))
+            ReadTimings.log("reading the tables of other databases for cleanup root=$cleanupRoot")
+            // The failure that stopped the reads is reported, not a database left unread because of it.
+            (tableReads.firstOrNull { (_, read) -> read.isFailure && read.exceptionOrNull() !is NotReadAfterFailure } ?: tableReads.firstOrNull { it.second.isFailure })
+                ?.let { (database, read) ->
+                    reading = "catalog=${database.first}, database=${database.second}: the tables"
+                    read.getOrThrow()
+                }
+            val tables = tableReads.flatMap { it.second.getOrThrow() }
             paths +=
                 tables.flatMap { table ->
                     reading = "table ${table.qualifiedName}: the location"
@@ -1250,7 +1423,6 @@ class CleanupUntrackedTableFoldersService {
                 paths.distinct().sorted(),
                 tables.filter { it.isUnresolved }.map { it.qualifiedName }.sorted(),
                 liveIceberg = tables.mapNotNull { table -> table.iceberg?.let { LiveIcebergTable(table.catalog, it) } },
-                skippedCatalogs = skippedCatalogs,
             )
         } catch (error: Exception) {
             logger.warn("Could not read the tables of other databases for catalog=${discoveredDatabase.catalog}, cleanup root=$cleanupRoot", error)
@@ -1267,17 +1439,21 @@ class CleanupUntrackedTableFoldersService {
         when {
             warehouses.isEmpty() -> "no warehouse setting"
             warehouses.any { StoragePathUtils.isQualifiedLocation(it) && StoragePathUtils.isSameBucket(it, root) } -> "warehouse in the same bucket"
+            warehouses.all { StoragePathUtils.isQualifiedLocation(it) } -> "warehouse in another bucket"
             else -> "warehouse is not a storage path"
         }
 
-    // The same checks as the first read under every cleanup root, with nothing reused from it. Paths are null when any
-    // of it could not be read under any root.
+    // The same checks as the first read under every cleanup root. Only the reads in [reused] are not made again; the
+    // lookups of tables named like a cleanup root's path are. Paths are null when any of it could not be read under any
+    // root. [index] holds the reads it used, for later databases.
     private fun finalOtherStorageCheck(
         discoveredDatabase: DiscoveredDatabase,
         cleanupRoots: List<String>,
         firstReadPaths: List<String>,
+        reused: OtherStorageSnapshot?,
+        index: OtherStorageIndex = OtherStorageIndex(catalogDiscoveryService, otherTablesPool, candidateDeletionGate.ticker, reused),
     ): OtherTableStorage {
-        val reads = DatabaseOtherStorageReads(OtherStorageIndex(catalogDiscoveryService))
+        val reads = DatabaseOtherStorageReads(index)
         val storage =
             OtherTableStorage.readEachRoot(cleanupRoots) { cleanupRoot ->
                 val unreadable = mutableListOf<String>()
@@ -1427,8 +1603,6 @@ private data class OtherTableStorage(
     val unresolvedTables: List<String>,
     val unreadableStorage: List<String> = emptyList(),
     val liveIceberg: List<LiveIcebergTable> = emptyList(),
-    // Session catalogs not read for a root because their warehouse is in another bucket.
-    val skippedCatalogs: List<String> = emptyList(),
 ) {
     val blockReason: DeletionBlockReason?
         get() =
@@ -1446,7 +1620,6 @@ private data class OtherTableStorage(
                 unresolvedTables = perRoot.flatMap { it.unresolvedTables }.distinct().sorted(),
                 unreadableStorage = perRoot.flatMap { it.unreadableStorage }.distinct(),
                 liveIceberg = perRoot.flatMap { it.liveIceberg }.distinct(),
-                skippedCatalogs = perRoot.flatMap { it.skippedCatalogs }.distinct().sorted(),
             )
 
         // Reads the roots in order and stops at the first one whose storage is unknown. combine() would leave every
@@ -1496,39 +1669,93 @@ private const val MAX_CAUSE_DEPTH = 20
 private interface OtherStorageReads {
     fun databaseLocations(catalog: String): Result<Map<String, String?>>
 
-    fun tables(
-        catalog: String,
-        database: String,
-    ): Result<List<DiscoveredTable>>
+    /** One result per (catalog, database), in the same order. */
+    fun tables(databases: List<Pair<String, String>>): List<Result<List<DiscoveredTable>>>
+}
+
+// A database not read because the read of another one failed. That failure is the one reported.
+private class NotReadAfterFailure : IllegalStateException("Not read, because the read of another database failed")
+
+private class TimedRead<T>(
+    val value: T,
+    /** Ticker time when the read started. */
+    val startedAt: Long,
+)
+
+// Complete reads of other storage, as they were when read. Never changed once made, so a worker thread can read it.
+private class OtherStorageSnapshot(
+    val databaseLocations: Map<String, TimedRead<Map<String, String?>>>,
+    val tables: Map<Pair<String, String>, TimedRead<List<DiscoveredTable>>>,
+) {
+    val oldestReadStartedAt: Long?
+        get() = (databaseLocations.values + tables.values).minOfOrNull { it.startedAt }
 }
 
 // A complete read is kept and shared by every configured database, because it can describe every visible table.
 // A failed read, or one with an unreadable database location or an unresolved table, is not kept, so a brief failure
-// does not block the databases processed after it. It still blocks the database that read it.
+// does not block the databases processed after it. It still blocks the database that read it. Each read keeps the
+// ticker time it started, so the deletion fence reuses only recent ones. [seed] starts the index with such reads.
 private class OtherStorageIndex(
     private val catalogDiscoveryService: CatalogDiscoveryService,
+    private val pool: CatalogReadPool,
+    private val ticker: Ticker,
+    seed: OtherStorageSnapshot? = null,
 ) : OtherStorageReads {
-    private val databaseLocations = mutableMapOf<String, Map<String, String?>>()
-    private val tables = mutableMapOf<Pair<String, String>, List<DiscoveredTable>>()
+    private val databaseLocations = seed?.databaseLocations.orEmpty().toMutableMap()
+    private val tables = seed?.tables.orEmpty().toMutableMap()
 
-    override fun databaseLocations(catalog: String): Result<Map<String, String?>> =
-        databaseLocations[catalog]?.let { Result.success(it) }
-            ?: runCatching { catalogDiscoveryService.visibleDatabaseLocations(catalog) }
-                .onSuccess { if (null !in it.values) databaseLocations[catalog] = it }
+    override fun databaseLocations(catalog: String): Result<Map<String, String?>> {
+        databaseLocations[catalog]?.let { return Result.success(it.value) }
+        val startedAt = ticker.nanos()
+        return runCatching { catalogDiscoveryService.visibleDatabaseLocations(catalog) }
+            .onSuccess { if (null !in it.values) databaseLocations[catalog] = TimedRead(it, startedAt) }
+    }
 
-    override fun tables(
-        catalog: String,
-        database: String,
-    ): Result<List<DiscoveredTable>> =
-        tables[catalog to database]?.let { Result.success(it) }
-            ?: runCatching { catalogDiscoveryService.discoverTables(catalog, database) }
-                .onSuccess { if (it.none(DiscoveredTable::isUnresolved)) tables[catalog to database] = it }
+    /** The kept reads that started at or after [notBefore], or all of them. Ticker times are compared by difference. */
+    fun snapshot(notBefore: Long? = null): OtherStorageSnapshot =
+        OtherStorageSnapshot(
+            databaseLocations.filterValues { notBefore == null || it.startedAt - notBefore >= 0 },
+            tables.filterValues { notBefore == null || it.startedAt - notBefore >= 0 },
+        )
+
+    /** Keeps each read of [newer] that started later than the one kept for the same catalog or database. */
+    fun absorb(newer: OtherStorageSnapshot) {
+        newer.databaseLocations.forEach { (key, read) -> if (databaseLocations[key].let { it == null || read.startedAt - it.startedAt > 0 }) databaseLocations[key] = read }
+        newer.tables.forEach { (key, read) -> if (tables[key].let { it == null || read.startedAt - it.startedAt > 0 }) tables[key] = read }
+    }
+
+    // Reads run on the pool. After the first failure, databases not yet started are left unread, since the storage is
+    // unknown anyway. The maps are only touched on this thread.
+    override fun tables(databases: List<Pair<String, String>>): List<Result<List<DiscoveredTable>>> {
+        val toRead = databases.distinct().filter { it !in tables }
+        val startedAt = ticker.nanos()
+        val failed = AtomicBoolean()
+        val progress = ReadProgress("Reading the tables of other databases", toRead.size)
+        val readOne = { (catalog, database): Pair<String, String> ->
+            if (failed.get()) {
+                Result.failure(NotReadAfterFailure())
+            } else {
+                val readStartedAt = System.nanoTime()
+                runCatching { catalogDiscoveryService.discoverTables(catalog, database) }
+                    .onSuccess { ReadTimings.database("$catalog.$database", System.nanoTime() - readStartedAt, it.size) }
+                    .onFailure { failed.set(true) }
+                    .also { progress.itemDone() }
+            }
+        }
+        // Only catalogs whose clients are known to be safe to share are read in parallel; the rest one at a time, first.
+        val safeCatalogs = toRead.map { it.first }.distinct().filter { catalogDiscoveryService.concurrentReadSafe(it) }.toSet()
+        val (parallel, sequential) = toRead.partition { it.first in safeCatalogs }
+        val byDatabase = (sequential.map { it to readOne(it) } + parallel.zip(pool.map(parallel, readOne))).toMap()
+        check(byDatabase.size == toRead.size) { "Read ${byDatabase.size} table lists for ${toRead.size} databases" }
+        byDatabase.forEach { (database, result) -> result.onSuccess { if (it.none(DiscoveredTable::isUnresolved)) tables[database] = TimedRead(it, startedAt) } }
+        return databases.map { database -> byDatabase[database] ?: Result.success(tables.getValue(database).value) }
+    }
 }
 
 // The reads of one database under all of its cleanup roots, dropped when the database is done. The run-wide index
 // keeps only complete reads, so without this a table list with an unresolved table, or a database list where only
 // this database's location is unreadable, would be read again for the second root. Each ownership read of the
-// deletion fence starts its own instance, so it reuses nothing from the first read or from an earlier fence read.
+// deletion fence starts its own instance; only its first read is seeded with recent run-wide reads.
 private class DatabaseOtherStorageReads(
     private val source: OtherStorageReads,
 ) : OtherStorageReads {
@@ -1538,10 +1765,15 @@ private class DatabaseOtherStorageReads(
     override fun databaseLocations(catalog: String): Result<Map<String, String?>> =
         databaseLocations.getOrPut(catalog) { source.databaseLocations(catalog) }
 
-    override fun tables(
-        catalog: String,
-        database: String,
-    ): Result<List<DiscoveredTable>> = tables.getOrPut(catalog to database) { source.tables(catalog, database) }
+    override fun tables(databases: List<Pair<String, String>>): List<Result<List<DiscoveredTable>>> {
+        val toRead = databases.distinct().filter { it !in tables }
+        if (toRead.isNotEmpty()) {
+            val read = source.tables(toRead)
+            check(read.size == toRead.size) { "Read ${read.size} table lists for ${toRead.size} databases" }
+            toRead.zip(read).forEach { (database, result) -> tables[database] = result }
+        }
+        return databases.map { tables.getValue(it) }
+    }
 }
 
 private data class CleanupRootFolders(

@@ -10,8 +10,11 @@ import java.time.Duration
  * delete is waited for only until the snapshot reaches it. Inside a delete call the storage client reads the object's
  * status and may retry before and after it sends the request, so the request can go out at any time until the call
  * returns or the wait ends. A delete the job stopped waiting for may still land later, with no bound on when.
+ * A read that takes more than half this age stops deletion (recheck_too_slow). How long a full read takes grows with
+ * the number of namespaces and tables and with the catalog's response time; the read timings in the run log show it.
+ * An owner registered after a read starts is seen only by the next one.
  */
-val OWNERSHIP_SNAPSHOT_MAX_AGE: Duration = Duration.ofMinutes(5)
+val OWNERSHIP_SNAPSHOT_MAX_AGE: Duration = Duration.ofMinutes(30)
 
 /**
  * A delete starts only while at least this much of the snapshot's age limit is left, or a tenth of the limit when
@@ -19,6 +22,13 @@ val OWNERSHIP_SNAPSHOT_MAX_AGE: Duration = Duration.ofMinutes(5)
  * call can still take longer than this, for example while the storage client retries, so it is not a bound.
  */
 val DELETE_START_MARGIN: Duration = Duration.ofSeconds(30)
+
+/**
+ * The deletion fence's first ownership read reuses reads of other storage that started at most this long ago, instead
+ * of reading the whole platform again for each database. Half of [OWNERSHIP_SNAPSHOT_MAX_AGE], so at least that much
+ * time is left to delete before the next read. This database's own tables are always read again.
+ */
+val OTHER_STORAGE_REUSE_MAX_AGE: Duration = OWNERSHIP_SNAPSHOT_MAX_AGE.dividedBy(2)
 
 /**
  * The checks the deletion service runs for each folder, in order: before listing it, on the listing, before each
@@ -121,6 +131,8 @@ data class FenceStop(
 class OtherStorageRecheck(
     val paths: List<String>?,
     val unresolvedTables: List<String>,
+    /** Ticker time when the oldest read this result reuses started; null when nothing was reused. */
+    val reusedReadStartedAt: Long? = null,
     private val onAccepted: () -> Unit = {},
 ) {
     val complete: Boolean

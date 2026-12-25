@@ -7,9 +7,9 @@ plugins {
     id("java")
     id("io.quarkus")
 
-    kotlin("jvm") version "2.4.21"
-    kotlin("plugin.allopen") version "2.4.21"
-    kotlin("plugin.jpa") version "2.4.21"
+    kotlin("jvm") version "2.5.0"
+    kotlin("plugin.allopen") version "2.5.0"
+    kotlin("plugin.jpa") version "2.5.0"
 }
 
 allprojects {
@@ -54,7 +54,7 @@ allprojects {
 
         // Test dependencies
         testImplementation("io.quarkus:quarkus-junit5")
-        testImplementation("io.mockk:mockk:1.14.12")
+        testImplementation("io.mockk:mockk:1.14.13")
         testImplementation("org.apache.spark:spark-sql_2.12:3.5.9")
         testImplementation("org.apache.spark:spark-core_2.12:3.5.9")
         testImplementation("org.apache.iceberg:iceberg-spark-runtime-3.5_2.12:1.9.0")
@@ -124,6 +124,24 @@ val verifyRunnerJarHasNoIceberg by tasks.registering {
     }
 }
 
+// application.properties removes this service file. Without that, JBoss LogManager takes over the JDK's System.Logger
+// in every Spark JVM that loads the jar.
+val verifyRunnerJarHasNoJdkLoggerFinder by tasks.registering {
+    description = "Fails the build if the runner jar registers a java.lang.System.LoggerFinder."
+    val buildDir = layout.buildDirectory
+    doLast {
+        val jars = buildDir.get().asFile.listFiles { file -> file.name.endsWith("-runner.jar") }.orEmpty()
+        if (jars.isEmpty()) throw GradleException("No runner jar found to check for a JDK logger finder")
+        jars.forEach { jar ->
+            ZipFile(jar).use { zip ->
+                if (zip.getEntry("META-INF/services/java.lang.System\$LoggerFinder") != null) {
+                    throw GradleException("${jar.name} registers a java.lang.System.LoggerFinder")
+                }
+            }
+        }
+    }
+}
+
 tasks.named("quarkusBuild") {
-    finalizedBy(verifyRunnerJarHasNoIceberg)
+    finalizedBy(verifyRunnerJarHasNoIceberg, verifyRunnerJarHasNoJdkLoggerFinder)
 }

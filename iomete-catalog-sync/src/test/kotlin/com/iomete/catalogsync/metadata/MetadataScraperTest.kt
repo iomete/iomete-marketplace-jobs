@@ -12,6 +12,7 @@ import com.iomete.catalogsync.config.InclusionRules
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.verify
+import jakarta.ws.rs.WebApplicationException
 import jakarta.ws.rs.core.Response
 import org.apache.spark.SparkContext
 import org.apache.spark.sql.SparkSession
@@ -55,6 +56,8 @@ class MetadataScraperTest {
 
         every { mockSparkSessionProvider.getSession(any()) } returns mockSparkSession
         every { mockApplicationConfig.inclusionRules } returns InclusionRules()
+        every { mockSparkSessionProvider.isLaunchCatalog(any()) } returns false
+        every { mockSparkSessionProvider.launchSettings() } returns emptyMap()
         every { mockApplicationConfig.exclusionRules } returns ExclusionRules()
         every { mockSparkSession.sparkContext() } returns mockSparkContext
         every { mockSparkContext.applicationId() } returns "app-test-123"
@@ -254,7 +257,7 @@ class MetadataScraperTest {
         val hotCatalog = CatalogDetails(
             name = "hot_catalog",
             type = listOf("INTERNAL"),
-            sparkProperties = mapOf("iomete.governance.index" to "false"),
+            sparkProperties = mapOf("spark.sql.catalog.hot_catalog.iomete.governance.index" to "false"),
         )
         every { mockApplicationConfig.inclusionRules } returns InclusionRules(
             catalogs = CatalogInclusionRule(names = listOf("hot_catalog")),
@@ -487,24 +490,64 @@ class MetadataScraperTest {
         verify(exactly = 0) { mockCatalogServiceClient.indexCatalog(any()) }
     }
 
-    // Pins a known gap: iom-core's owned-catalogs response carries no catalog properties, so catalog-level
-    // property rules (including the default `iomete.governance.index=false`) cannot match in a private domain.
-    // Flip this test when owned-catalogs starts returning the properties.
     @Test
-    fun `a private domain cannot exclude a catalog by its properties because owned-catalogs returns none`() {
-        val owned = CatalogDetails(name = "owned", type = listOf("iceberg"))
-        every { mockApplicationConfig.inclusionRules } returns InclusionRules(
-            catalogs = CatalogInclusionRule(names = listOf("owned")),
+    fun `a catalog iom-core lists with the governance flag off is skipped`() {
+        val flagged = CatalogDetails(
+            name = "flagged",
+            type = listOf("iceberg"),
+            sparkProperties = mapOf("spark.sql.catalog.flagged.iomete.governance.index" to "false"),
         )
+        every { mockCoreServiceClient.catalogs() } returns listOf(flagged, testCatalog)
+        every { mockSparkMetadataReader.getSchemas(mockSparkSession, "test_catalog") } returns emptyList()
+        every { mockCatalogServiceClient.indexCatalog(any()) } returns mockk()
+
+        scraper.run()
+
+        verify(exactly = 0) { mockSparkSessionProvider.getSession(match { it.name == "flagged" }) }
+        verify(exactly = 0) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "flagged" }) }
+        verify(exactly = 1) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "test_catalog" }) }
+    }
+
+    @Test
+    fun `a private domain skips an owned catalog launched with the governance flag off`() {
+        val flagged = CatalogDetails(name = "flagged", type = listOf("iceberg"))
+        val owned = CatalogDetails(name = "owned", type = listOf("iceberg"))
         every { mockCoreServiceClient.domain("private-a") } returns CoreClient.Domain(isPrivate = true)
-        every { mockCoreServiceClient.ownedCatalogs("private-a") } returns CoreClient.OwnedCatalogs(listOf(owned))
-        every { mockSparkSessionProvider.isLaunchCatalog("owned") } returns true
+        every { mockCoreServiceClient.ownedCatalogs("private-a") } returns CoreClient.OwnedCatalogs(listOf(flagged, owned))
+        every { mockSparkSessionProvider.isLaunchCatalog(any()) } returns true
+        every { mockSparkSessionProvider.launchSettings() } returns mapOf(
+            "spark.sql.catalog.flagged" to "org.apache.iceberg.spark.SparkCatalog",
+            "spark.sql.catalog.flagged.iomete.governance.index" to "false",
+            "spark.sql.catalog.owned" to "org.apache.iceberg.spark.SparkCatalog",
+        )
         every { mockSparkMetadataReader.getSchemas(mockSparkSession, "owned") } returns emptyList()
         every { mockCatalogServiceClient.indexCatalog(any()) } returns mockk()
 
         scraperIn("private-a").run()
 
+        verify(exactly = 0) { mockSparkSessionProvider.getSession(match { it.name == "flagged" }) }
+        verify(exactly = 0) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "flagged" }) }
         verify(exactly = 1) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "owned" }) }
+    }
+
+    @Test
+    fun `a launch catalog is matched against the launch settings it is opened with`() {
+        val launched = CatalogDetails(
+            name = "launched",
+            type = listOf("iceberg"),
+            sparkProperties = mapOf("spark.sql.catalog.launched.iomete.governance.index" to "false"),
+        )
+        every { mockCoreServiceClient.catalogs() } returns listOf(launched)
+        every { mockSparkSessionProvider.isLaunchCatalog("launched") } returns true
+        every { mockSparkSessionProvider.launchSettings() } returns mapOf(
+            "spark.sql.catalog.launched" to "org.apache.iceberg.spark.SparkCatalog",
+        )
+        every { mockSparkMetadataReader.getSchemas(mockSparkSession, "launched") } returns emptyList()
+        every { mockCatalogServiceClient.indexCatalog(any()) } returns mockk()
+
+        scraper.run()
+
+        verify(exactly = 1) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "launched" }) }
     }
 
     @Test
@@ -512,6 +555,40 @@ class MetadataScraperTest {
         every { mockCoreServiceClient.domain("private-a") } throws RuntimeException("iom-core unavailable")
 
         assertThrows<RuntimeException> { scraperIn("private-a").run() }
+
+        verify(exactly = 0) { mockCoreServiceClient.catalogs() }
+        verify(exactly = 0) { mockCatalogServiceClient.indexCatalog(any()) }
+    }
+
+    @Test
+    fun `an older iom-core without the domain lookup syncs all catalogs`() {
+        every { mockCoreServiceClient.domain("private-a") } throws WebApplicationException(404)
+        every { mockCoreServiceClient.ownedCatalogs("private-a") } throws WebApplicationException(404)
+        every { mockCoreServiceClient.catalogs() } returns listOf(testCatalog)
+        every { mockSparkMetadataReader.getSchemas(mockSparkSession, "test_catalog") } returns emptyList()
+        every { mockCatalogServiceClient.indexCatalog(any()) } returns mockk()
+
+        scraperIn("private-a").run()
+
+        verify(exactly = 1) { mockCatalogServiceClient.indexCatalog(match { it.catalog == "test_catalog" }) }
+    }
+
+    @Test
+    fun `a domain lookup 404 on a newer iom-core stops the run before anything is indexed`() {
+        every { mockCoreServiceClient.domain("private-a") } throws WebApplicationException(404)
+        every { mockCoreServiceClient.ownedCatalogs("private-a") } returns CoreClient.OwnedCatalogs(emptyList())
+
+        assertThrows<WebApplicationException> { scraperIn("private-a").run() }
+
+        verify(exactly = 0) { mockCoreServiceClient.catalogs() }
+        verify(exactly = 0) { mockCatalogServiceClient.indexCatalog(any()) }
+    }
+
+    @Test
+    fun `a domain lookup server error stops the run before anything is indexed`() {
+        every { mockCoreServiceClient.domain("private-a") } throws WebApplicationException(500)
+
+        assertThrows<WebApplicationException> { scraperIn("private-a").run() }
 
         verify(exactly = 0) { mockCoreServiceClient.catalogs() }
         verify(exactly = 0) { mockCatalogServiceClient.indexCatalog(any()) }

@@ -7,7 +7,6 @@ import com.iomete.cleanup.untrackedtablefolders.catalog.DiscoveredTable
 import com.iomete.cleanup.untrackedtablefolders.config.ApplicationConfig
 import com.iomete.cleanup.untrackedtablefolders.storage.DELETE_START_MARGIN
 import com.iomete.cleanup.untrackedtablefolders.storage.InMemoryS3FileSystem
-import com.iomete.cleanup.untrackedtablefolders.storage.OWNERSHIP_SNAPSHOT_MAX_AGE
 import io.mockk.every
 import org.apache.hadoop.fs.FileSystem
 import org.junit.jupiter.api.AfterEach
@@ -19,6 +18,9 @@ import org.junit.jupiter.api.Test
 import java.time.Duration
 
 private const val G_CATALOG = "example_catalog"
+
+// The fence works the same at any limit. These steps are sized for 5 minutes, shorter than the job's own limit.
+private val G_LIMIT: Duration = Duration.ofMinutes(5)
 private const val G_WAREHOUSE = "s3a://bucket/lake"
 private const val G_SALES = "s3a://bucket/lake/sales.db"
 private const val G_ARCHIVE = "s3a://bucket/lake/archive.db"
@@ -110,7 +112,7 @@ class GradualClockFlowTest {
         val keys = (0 until 30).map { "part-%02d.parquet".format(it) }
         putFolder("$G_SALES/orphan_big", *keys.toTypedArray())
         folders("orphan_z")
-        val flow = flow(slowReadAfterStart = OWNERSHIP_SNAPSHOT_MAX_AGE.dividedBy(2).plusSeconds(1))
+        val flow = flow(slowReadAfterStart = G_LIMIT.dividedBy(2).plusSeconds(1))
         stepPerDelete(Duration.ofSeconds(20))
 
         flow.run()
@@ -178,7 +180,7 @@ class GradualClockFlowTest {
         CleanupFlowHarness(
             ApplicationConfig(catalog = G_CATALOG, databases = listOf("sales"), dryRun = false, deleteEnabled = true),
             ticker = clock,
-            snapshotMaxAge = OWNERSHIP_SNAPSHOT_MAX_AGE,
+            snapshotMaxAge = G_LIMIT,
         ).also {
             val t1 = DiscoveredTable(G_CATALOG, "sales", "t1", isTemporary = false, location = "$G_SALES/t1")
             every { it.catalogDiscoveryService.discoverDatabase(G_CATALOG, "sales") } answers {
@@ -235,7 +237,7 @@ class GradualClockFlowTest {
     }
 
     private fun assertEveryDeleteWithinLimit() {
-        val limit = OWNERSHIP_SNAPSHOT_MAX_AGE.minus(DELETE_START_MARGIN)
+        val limit = G_LIMIT.minus(DELETE_START_MARGIN)
         assertTrue(deleteAges.isNotEmpty())
         assertTrue(deleteAges.all { it <= limit }, "ages at each delete in seconds: ${deleteAges.map { it.seconds }}")
     }

@@ -358,11 +358,20 @@ class CleanupSummaryLogger {
             add("")
             add("FOLDERS HELD BY STORAGE CHECKS")
             add("")
-            add("  These folders passed every ownership and age check, but what is stored in them, or how")
-            add("  long earlier runs have seen them unchanged, does not show they are safe to delete.")
+            add("  These folders are not at the location of any visible table, and they passed the age check.")
+            add("  Another check still keeps them. The reason above each list says which one.")
             summary.storageHolds.pathsByReason.forEach { (reason, paths) ->
                 add("")
                 add("  ${reason.code}: ${storageHoldExplanation(reason)}")
+                if (reason == StorageHoldReason.AWAITING_CONFIRMATION) {
+                    summary.storageHolds.earliestConfirmation?.let {
+                        add("  The first of these can be deleted by a run that lists it after $it, if every run until then")
+                        add("  sees it unchanged.")
+                    }
+                    summary.storageHolds.confirmationNotStarted.takeIf { it > 0 }?.let {
+                        add("  $it of these were not yet seen by a SUCCESS run. Their 72 hours start when the first one ends.")
+                    }
+                }
                 add("")
                 addListOrNone(paths)
             }
@@ -519,7 +528,7 @@ class CleanupSummaryLogger {
                 "default folders of other databases the job can see".takeIf { checks.otherDatabaseFolders },
                 "configured exclusions",
                 "tables of other databases the job can see".takeIf { checks.otherTables },
-                "same-bucket catalogs of the Spark session".takeIf { checks.otherTables },
+                "other catalogs of the Spark session".takeIf { checks.otherTables },
                 FINAL_RECHECK.takeIf { checks.finalRecheck },
             ),
         )
@@ -528,9 +537,9 @@ class CleanupSummaryLogger {
             listOfNotNull(
                 "default folders of other databases".takeUnless { checks.otherDatabaseFolders },
                 "tables of other databases".takeUnless { checks.otherTables },
-                "same-bucket catalogs of the Spark session".takeUnless { checks.otherTables },
+                "other catalogs of the Spark session".takeUnless { checks.otherTables },
                 FINAL_RECHECK.takeUnless { checks.finalRecheck },
-                "catalogs in another bucket or outside the Spark session",
+                "catalogs outside the Spark session",
                 "tables the job cannot see",
                 "tables of nested namespaces",
                 "files a table uses outside its own folder",
@@ -679,6 +688,11 @@ class CleanupSummaryLogger {
                     "The row that names the folders about to be deleted could not be written or read back, so",
                     "later runs could not tell that this run may have deleted them. The WARN log has the details.",
                 )
+            DeletionBlockReason.DELETION_STOPPED_BEFORE_FIRST_DELETE ->
+                listOf(
+                    "The check right before the first delete stopped, for example a read that took too long,",
+                    "so no delete was sent. The confirmation of earlier runs is kept. The WARN log gives the cause.",
+                )
         }
 
     private fun storageHoldExplanation(reason: StorageHoldReason): String =
@@ -692,7 +706,12 @@ class CleanupSummaryLogger {
                 "plain Spark output with no table metadata. A table or job may still read it by path."
             StorageHoldReason.DATA_ONLY_NOT_PLAIN_OUTPUT ->
                 "files with no table metadata that are neither commit scratch nor plain Spark output."
-            StorageHoldReason.LIVE_TABLES_INCOMPLETE -> "not every live table was read (a read failed, or a catalog in another bucket was skipped), so one of them may use the folder."
+            StorageHoldReason.LIVE_TABLES_INCOMPLETE -> "not every live table was read, so one of them may use the folder."
+            StorageHoldReason.ROOT_WITHOUT_VISIBLE_TABLE ->
+                "no visible table of the database is stored in this cleanup root, so a table the job cannot see may use the folder. " +
+                    "See clean_roots_without_visible_tables."
+            StorageHoldReason.CATALOG_VISIBILITY_UNVERIFIED ->
+                "a catalog of the session was read through a credential that may not see every table, so a hidden table may use the folder."
             StorageHoldReason.LIVE_TABLE_UUID -> "its metadata has the UUID of a live table, which may still read it."
             StorageHoldReason.LIVE_FILE_REFERENCED -> "a live table's current metadata names a file in the folder."
             StorageHoldReason.NAME_MAPPED_FILE_REFERENCED -> "a table that imported files (add_files, migrate, snapshot) uses a file in the folder."

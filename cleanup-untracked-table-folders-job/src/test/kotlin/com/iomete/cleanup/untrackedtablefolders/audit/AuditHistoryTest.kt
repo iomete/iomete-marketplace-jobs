@@ -68,6 +68,20 @@ class AuditHistoryTest {
     }
 
     @Test
+    fun `the confirmation starts at the oldest SUCCESS row of the unbroken chain`() {
+        fun start(vararg rows: AuditHistoryRow) = AuditHistory.Read(rows.toList()).confirmationStart(folder, fp)
+
+        assertEquals(hoursBefore(30), start(row("r3", 1, status = "BLOCKED", prev = "r2"), row("r2", 30, prev = "r1"), row("r1", 50, status = "BLOCKED")))
+        assertEquals(hoursBefore(50), start(row("r2", 30, prev = "r1"), row("r1", 50)))
+        // A change in the newest row: nothing before it counts.
+        assertEquals(null, start(row("r2", 1, seen = mapOf(folder to "fp1:bbbb"), prev = "r1"), row("r1", 80)))
+        assertEquals(null, start(row("r1", 10, status = "BLOCKED")))
+        // A broken link: the chain ends at the newest row.
+        assertEquals(hoursBefore(1), start(row("r2", 1, prev = "r9"), row("r1", 80)))
+        assertEquals(null, start(row("r1", 80, deleted = listOf(folder))))
+    }
+
+    @Test
     fun `a missing or broken link between rows confirms nothing`() {
         assertFalse(confirms(row("r3", 1, prev = "r9"), row("r1", 80)))
         assertFalse(confirms(row("r2", 1, prev = null), row("r1", 80)))
@@ -87,6 +101,28 @@ class AuditHistoryTest {
         assertFalse(confirms(intent(2, null), row("r1", 80)))
         assertTrue(confirms(intent(2, listOf("$folder-other")), row("r1", 80)))
         assertTrue(confirms(intent(90, listOf(folder)), row("r1", 80)))
+    }
+
+    @Test
+    fun `an intent of a run whose final row is BLOCKED is ignored, since that run sent no delete`() {
+        val intent = row("r2", 2, status = AUDIT_STATUS_INTENT, seen = null, candidates = listOf(folder))
+        val final = { status: String -> row("r2", 1, status = status, prev = "r1") }
+        assertTrue(confirms(intent, final(AUDIT_STATUS_BLOCKED), row("r1", 80)))
+        assertFalse(confirms(intent, final("FAILED"), row("r1", 80)))
+        assertFalse(confirms(intent, final(AUDIT_STATUS_SUCCESS), row("r1", 80)))
+        // No final row: the run may have stopped after a delete, so its intent counts.
+        assertFalse(confirms(intent, row("r1", 80)))
+        // A BLOCKED row of another run does not void this intent.
+        assertFalse(confirms(intent, row("r3", 1, status = AUDIT_STATUS_BLOCKED, prev = "r1"), row("r1", 80)))
+    }
+
+    @Test
+    fun `a run with a BLOCKED row and another final row for the same database keeps its intent`() {
+        // The same database listed twice in one run: the first pass may have deleted, the second was blocked.
+        val intent = row("r2", 3, status = AUDIT_STATUS_INTENT, seen = null, candidates = listOf(folder))
+        val failed = row("r2", 2, status = "FAILED", prev = "r1")
+        val blocked = row("r2", 1, status = AUDIT_STATUS_BLOCKED, prev = "r2")
+        assertFalse(confirms(intent, failed, blocked, row("r1", 80)))
     }
 
     @Test

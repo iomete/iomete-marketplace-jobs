@@ -12,6 +12,7 @@ import com.iomete.catalogsync.config.enforceSchemaExclusionRules
 import com.iomete.catalogsync.config.ignoreExcluded
 import jakarta.annotation.PreDestroy
 import jakarta.inject.Singleton
+import jakarta.ws.rs.WebApplicationException
 import org.apache.spark.sql.SparkSession
 import org.eclipse.microprofile.config.inject.ConfigProperty
 import org.eclipse.microprofile.rest.client.inject.RestClient
@@ -159,17 +160,15 @@ class MetadataScraper(
 
     /**
      * A private domain's job syncs only the catalogs the domain owns, reached with its launch settings.
-     * Any other domain syncs the install-wide list. A failed lookup stops the run.
+     * Any other domain syncs the install-wide list. A failed lookup stops the run, except a 404 from an older iom-core.
      */
     private fun catalogsToSync(): SyncScope {
-        val isPrivate =
-            checkNotNull(coreServiceClient.domain(domain).isPrivate) { "iom-core did not say whether domain $domain is private" }
-        if (!isPrivate) return SyncScope(coreServiceClient.catalogs(), isPrivate = false)
+        if (!isPrivateDomain()) return SyncScope(coreServiceClient.catalogs(), isPrivate = false)
 
         logger.info("Domain {} is private, syncing only its own catalogs", domain)
         val catalogs = coreServiceClient.ownedCatalogs(domain).catalogs.filter { catalog ->
             sparkSessionProvider.isLaunchCatalog(catalog.name).also { launched ->
-                if (!launched) logger.warn("Skipping catalog {}: the job was not launched with its settings", catalog.name)
+                if (!launched) logger.error("Skipping catalog {}: the job was not launched with its settings", catalog.name)
             }
         }
         return SyncScope(catalogs, isPrivate = true)
@@ -180,7 +179,7 @@ class MetadataScraper(
     // An included catalog that an exclusion rule drops would otherwise sync nothing on every run, logged only at INFO.
     private fun excludeOrKeep(catalog: CatalogDetails): CatalogDetails? =
         try {
-            exclusionRules.enforceCatalogExclusionRules(catalog)
+            exclusionRules.enforceCatalogExclusionRules(catalog.name, sparkSettingsOf(catalog))
             catalog
         } catch (e: ExcludedItemException) {
             if (catalog.name in inclusionRules.catalogs.names) {
@@ -212,6 +211,40 @@ class MetadataScraper(
             )
         }
     }
+
+    /**
+     * The Spark settings the job opens [catalog] with, as [SparkSessionProvider.getSession] picks them: the launch
+     * settings for a catalog the job was launched with, otherwise the ones iom-core lists. Owned catalogs come
+     * without settings, and a private domain's job syncs only its launch catalogs.
+     */
+    private fun sparkSettingsOf(catalog: CatalogDetails): Map<String, Any?> =
+        if (sparkSessionProvider.isLaunchCatalog(catalog.name)) sparkSessionProvider.launchSettings() else catalog.sparkProperties
+
+    /** Older iom-core has no domain lookup and no private domains, so a 404 reads as not private. */
+    private fun isPrivateDomain(): Boolean {
+        val lookup =
+            try {
+                coreServiceClient.domain(domain)
+            } catch (e: WebApplicationException) {
+                if (e.response.status != 404 || hasOwnedCatalogsEndpoint()) throw e
+
+                logger.warn("Domain lookup for {} returned 404, treating it as not private and syncing all catalogs", domain)
+                return false
+            }
+
+        return checkNotNull(lookup.isPrivate) { "iom-core did not say whether domain $domain is private" }
+    }
+
+    /** Newer iom-core answers owned-catalogs, so a 404 from the lookup there is a real failure. */
+    private fun hasOwnedCatalogsEndpoint(): Boolean =
+        try {
+            coreServiceClient.ownedCatalogs(domain)
+            true
+        } catch (e: WebApplicationException) {
+            if (e.response.status != 404) throw e
+
+            false
+        }
 
     private fun processSchema(
         spark: SparkSession,

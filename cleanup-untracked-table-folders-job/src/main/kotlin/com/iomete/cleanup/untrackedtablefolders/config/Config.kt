@@ -49,6 +49,25 @@ data class ApplicationConfig(
     // Listed for reporting only. Approval never makes a location eligible for deletion.
     @field:JsonProperty("report_only_storage_roots")
     val reportOnlyStorageRoots: Map<String, List<String>> = emptyMap(),
+
+    // Session catalogs the operator states are read with a credential that sees every table that could store files
+    // in the cleanup roots. They are still read in full and their tables still protect folders; they only stop
+    // holding every folder as catalog_visibility_unverified. A statement, not something the job can check.
+    @field:JsonProperty("assume_complete_catalogs")
+    val assumeCompleteCatalogs: List<String> = emptyList(),
+
+    // Folders of only plain Spark output (part-*, _SUCCESS, *.crc) and no table metadata are held by default: a
+    // dataset written and read by path looks the same as a dropped external table. True lets them go on to the other
+    // checks and the 72-hour confirmation.
+    @field:JsonProperty("delete_plain_output_folders")
+    val deletePlainOutputFolders: Boolean = false,
+
+    // A database's two folders (<db>.db and the folder without .db) are both cleanup roots when the catalog places the
+    // database in both. A folder no visible table of the database is stored in is the database's by those folder
+    // rules alone, so a table the job cannot see there would look dropped. Its folders are held by default. True is
+    // the operator's statement that no catalog outside the job's session stores tables in those folders.
+    @field:JsonProperty("clean_roots_without_visible_tables")
+    val cleanRootsWithoutVisibleTables: Boolean = false,
 ) {
     // Not a property, so the config parser cannot see it or accept a key for it. Every run that is not a dry run can
     // delete, so it gets the minimum. A dry run keeps the configured value, 0 included, so it stays usable for testing.
@@ -118,6 +137,10 @@ data class ApplicationConfig(
             require(roots.none { it.isBlank() }) {
                 "report_only_storage_roots entries must not be blank: $database"
             }
+        }
+
+        require(assumeCompleteCatalogs.none { it.isBlank() }) {
+            "assume_complete_catalogs entries must not be blank"
         }
 
         require(olderThanHours >= 0) {

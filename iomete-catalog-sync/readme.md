@@ -35,9 +35,8 @@ The job reads an optional config from `/etc/configs/application.json` (mount it 
 2. Every exclusion rule then still runs on what is left: `catalogs.names`, `catalogs.filter_by_properties` and `default_rule`.
 3. Exclusion always wins. A catalog that is in the inclusion list and also matches any exclusion rule is not synced, and the run logs a warning naming the rule.
 
-For example, outside private domains, an included catalog with the `iomete.governance.index=false` property is never synced, because the default rule excludes it.
+For example, an included catalog with the `iomete.governance.index=false` property is never synced, because the default rule excludes it.
 
-**Private domains:** catalog properties are not available to the job there, so catalog-level property rules (`catalogs.filter_by_properties`, and `default_rule` at catalog level) never match. In a private domain, an included catalog with `iomete.governance.index=false` **is** synced, and no warning is logged. To skip a catalog there, list it in `exclusion_rules.catalogs.names`. Schema and table property rules still work, because they read the schema's and table's own properties.
 
 ## Failures
 

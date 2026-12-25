@@ -18,6 +18,7 @@ import com.iomete.catalogsync.presidio.EntityType
 import com.iomete.catalogsync.presidio.PIIDetectionService
 import com.iomete.catalogsync.presidio.PresidioClient
 import com.iomete.catalogsync.presidio.PresidioResponse
+import com.iomete.catalogsync.settings
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.slot
@@ -313,6 +314,8 @@ class CatalogSyncIntegrationTest {
         every { coreClient.domain("default") } returns CoreClient.Domain(isPrivate = false)
         every { coreClient.catalogs() } returns listOf(testCatalog)
         every { sparkSessionProvider.getSession(any()) } returns spark
+        every { sparkSessionProvider.isLaunchCatalog(any()) } returns true
+        every { sparkSessionProvider.launchSettings() } answers { spark.settings() }
 
         val capturedTables = mutableListOf<TableMetadata>()
         val capturedSchemas = mutableListOf<SchemaMetadata>()
@@ -379,6 +382,39 @@ class CatalogSyncIntegrationTest {
             verify(exactly = 2) { catalogClient.indexSchema(any()) }
             verify(exactly = 1) { catalogClient.indexCatalog(any()) }
         } finally {
+            scraper.shutdown()
+        }
+    }
+
+    @Test
+    fun `a catalog launched with the governance flag off is not synced`() {
+        val coreClient: CoreClient = mockk()
+        val catalogClient: CatalogClient = mockk(relaxed = true)
+        val sparkSessionProvider: SparkSessionProvider = mockk()
+
+        every { coreClient.domain("default") } returns CoreClient.Domain(isPrivate = false)
+        every { coreClient.catalogs() } returns listOf(CatalogDetails(name = "test_catalog", type = listOf("iceberg")))
+        every { sparkSessionProvider.isLaunchCatalog(any()) } returns true
+        every { sparkSessionProvider.launchSettings() } answers { spark.settings() }
+
+        val scraper = MetadataScraper(
+            sparkSessionProvider = sparkSessionProvider,
+            applicationConfig = applicationConfig,
+            sparkMetadataReader = sparkMetadataReader,
+            tableMetadataExtractor = tableMetadataExtractor,
+            coreServiceClient = coreClient,
+            catalogServiceClient = catalogClient,
+            domain = "default",
+        )
+
+        spark.conf().set("spark.sql.catalog.test_catalog.iomete.governance.index", "false")
+        try {
+            scraper.run()
+
+            verify(exactly = 0) { sparkSessionProvider.getSession(any()) }
+            verify(exactly = 0) { catalogClient.indexCatalog(any()) }
+        } finally {
+            spark.conf().unset("spark.sql.catalog.test_catalog.iomete.governance.index")
             scraper.shutdown()
         }
     }

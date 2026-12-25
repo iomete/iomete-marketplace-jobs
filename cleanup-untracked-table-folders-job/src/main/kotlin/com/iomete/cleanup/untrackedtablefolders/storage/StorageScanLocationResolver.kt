@@ -84,10 +84,10 @@ class StorageScanLocationResolver {
         return resolvedScanLocation
     }
 
-    // When tables leave the resolved root, the database folder without `.db` becomes a second cleanup root, but
-    // only where this catalog itself puts the database's tables and a verified table is stored. A location
-    // guessed for an unresolved table is never passed here. resolve() has already checked the twin against
-    // bucket and warehouse roots.
+    // A database at `<db>.db` owns two folders: that location and the same path without `.db`, where the managed REST
+    // catalog puts its tables. Both are cleanup roots when the catalog itself derives the second one, whichever of the
+    // two holds the visible tables. A location guessed for an unresolved table is never passed here. resolve() has
+    // already checked both against bucket and warehouse roots.
     fun cleanupRoots(
         resolvedScanLocation: String,
         databaseLocation: String,
@@ -97,34 +97,41 @@ class StorageScanLocationResolver {
         val resolvedRoot = StoragePathUtils.normalizeLocation(resolvedScanLocation)
         val primaryOnly = { status: String -> CleanupRoots(listOf(resolvedScanLocation), status) }
 
-        val tablesOutside = activeTableLocations.filterNot { StoragePathUtils.isSameOrChildLocation(it, resolvedRoot) }
-        val twin =
-            StoragePathUtils.allowedDatabaseRoots(databaseLocation).singleOrNull { it != resolvedRoot }
-        if (tablesOutside.isEmpty() || resolvedRoot != StoragePathUtils.normalizeLocation(databaseLocation) || twin == null) {
+        val databaseRoot = StoragePathUtils.normalizeLocation(databaseLocation)
+        val twin = StoragePathUtils.allowedDatabaseRoots(databaseLocation).singleOrNull { it != databaseRoot }
+        if (twin == null || resolvedRoot !in setOf(databaseRoot, twin)) {
             return primaryOnly(MANAGED_ROOT_NOT_APPLICABLE)
         }
 
+        // The twin is this database's folder by two independent rules: the database location without .db, and the
+        // folder the managed REST catalog derives for the namespace. So both folders are scanned even when every table
+        // stored in one of them was dropped, which is when it holds most of what this job is for.
         val restRoot = derivedRestNamespaceRoot()?.let(StoragePathUtils::normalizeLocation)
         val refusal =
             when {
                 restRoot == null -> "rest_root_not_derived"
                 restRoot != twin -> "rest_root_differs"
                 activeTableLocations.any { StoragePathUtils.isSameOrChildLocation(twin, it) } -> "table_at_or_above_root"
-                tablesOutside.none { StoragePathUtils.isSameOrChildLocation(it, twin) } -> "no_visible_table"
+                activeTableLocations.any { StoragePathUtils.isSameOrChildLocation(databaseRoot, it) } -> "table_at_or_above_root"
                 else -> null
             }
+        val otherRoot = if (resolvedRoot == databaseRoot) twin else databaseRoot
         if (refusal != null) {
-            logger.info("Not using $twin as a second cleanup root for databaseLocation=$databaseLocation: $refusal")
+            logger.info("Not using $otherRoot as a second cleanup root for databaseLocation=$databaseLocation: $refusal")
             return primaryOnly(managedRootRefused(refusal))
         }
 
-        val primaryHoldsTable = tablesOutside.size < activeTableLocations.size
-        // The twin keeps the resolved root's scheme, so candidates from both roots stay one filesystem target.
-        val twinLocation = Path(resolvedScanLocation.trim()).toUri().scheme?.let { "$it:${twin.substringAfter(':')}" } ?: twin
-        return CleanupRoots(
-            locations = if (primaryHoldsTable) listOf(resolvedScanLocation, twinLocation) else listOf(twinLocation),
-            managedRootStatus = MANAGED_ROOT_USED,
-        )
+        // The second root keeps the resolved root's scheme, so candidates from both roots stay one filesystem target.
+        val withScheme = { root: String -> Path(resolvedScanLocation.trim()).toUri().scheme?.let { "$it:${root.substringAfter(':')}" } ?: root }
+        val holdsTable = { root: String -> activeTableLocations.any { StoragePathUtils.isSameOrChildLocation(it, root) } }
+        // Roots that hold a visible table come first, so the audit row's storage_scan_location is one of them.
+        val locations =
+            if (holdsTable(resolvedRoot)) {
+                listOf(resolvedScanLocation, withScheme(otherRoot))
+            } else {
+                listOf(withScheme(otherRoot), resolvedScanLocation)
+            }
+        return CleanupRoots(locations = locations, managedRootStatus = MANAGED_ROOT_USED)
     }
 
     private fun validateDatabaseBoundary(
