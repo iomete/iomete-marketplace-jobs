@@ -1,4 +1,4 @@
-FROM iomete.azurecr.io/iomete/spark-py:3.5.9-v1
+FROM iometerelease.azurecr.io/iomete/spark-py:3.5.9-v2
 
 WORKDIR /app
 
