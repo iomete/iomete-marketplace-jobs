@@ -2,8 +2,10 @@ import io
 import json
 import re
 import sys
+import threading
 from contextlib import redirect_stdout
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
@@ -414,13 +416,13 @@ def test_targets_file(tmp_path):
 def test_settings_from_env_and_args():
     env = env_for("a2", "dev", key="spark.*", value="", SCAN_DATABASE="spark_catalog.other_db", SCAN_WORKERS="3",
                   SCAN_SOURCE_CLUSTER="a2")
-    s = scan.Settings.from_env(env, scan.parse_args(["--only", "dev"]))
+    s = scan.Settings.from_env(env, scan.parse_args(["--print", "--only", "dev"]))
     assert [t.name for t in s.targets] == ["dev"]
     assert (s.key, s.value, s.database, s.workers, s.scanner_cluster) == ("spark.*", None, "spark_catalog.other_db", 3, "a2")
     s = scan.Settings.from_env(env_for("a2"), scan.parse_args([]))
     assert (s.key, s.value, s.database, s.title) == ("spark.log.level", "DEBUG", scan.DEFAULT_DATABASE, scan.DEFAULT_TITLE)
     with pytest.raises(ValueError, match="unknown target"):
-        scan.Settings.from_env(env_for("a2"), scan.parse_args(["--only", "nope"]))
+        scan.Settings.from_env(env_for("a2"), scan.parse_args(["--print", "--only", "nope"]))
     with pytest.raises(ValueError, match="SCAN_TARGETS"):
         scan.Settings.from_env({}, scan.parse_args([]))
 
@@ -709,6 +711,67 @@ def test_an_answer_that_is_not_json_is_an_error_of_the_cluster_not_a_missing_ans
     result = scan.scan_target(client, scan.Matcher("spark.log.level", "DEBUG"))
     assert result.status == scan.TARGET_FAILED and result.error == "HTTP 200: the answer is not JSON: <html>Sign in</html>"
     assert scan.coverage(result) == "not scanned"
+
+
+def test_only_some_targets_is_for_print_and_never_for_a_run_that_writes_the_tables():
+    """The next run compares with the last one that wrote the tables. A cluster that run left out would
+    count as taken off the list, and its open computes would come back as new."""
+    with pytest.raises(ValueError, match="--only needs --print"):
+        scan.Settings.from_env(env_for("a2", "dev"), scan.parse_args(["--only", "dev"]))
+    spark = FakeSpark()
+    code = scan.main(["--only", "dev"], env=env_for("a2", "dev"), spark_factory=lambda: spark,
+                     api_factory=lambda target: None)
+    assert code == 2 and not spark.sql_log
+
+
+def test_a_redirect_is_not_followed_so_the_token_stays_with_the_target():
+    """A proxy in front of the API that sends the request on to its login host: urllib would follow and
+    hand that host the token."""
+    seen = []
+
+    class Elsewhere(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(dict(self.headers))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"items": []}')
+
+        def log_message(self, *args):
+            pass
+
+    class Proxy(BaseHTTPRequestHandler):
+        code = 302
+
+        def do_GET(self):
+            self.send_response(self.code)
+            self.send_header("Location", f"http://127.0.0.1:{elsewhere.server_port}/login?next=tok-secret-123")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    elsewhere, proxy = HTTPServer(("127.0.0.1", 0), Elsewhere), HTTPServer(("127.0.0.1", 0), Proxy)
+    for server in (elsewhere, proxy):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        client = scan.ApiClient(scan.Target("a2", f"http://127.0.0.1:{proxy.server_port}", "tok-secret-123"),
+                                retries=2, retry_delay=0)
+        for code in (301, 302, 303, 307, 308):
+            Proxy.code = code
+            with pytest.raises(scan.ApiError) as caught:
+                client.get("/api/v1/admin/domains")
+            assert caught.value.status == code and not caught.value.environment_level
+            assert caught.value.body.startswith(
+                f"redirected to http://127.0.0.1:{elsewhere.server_port}/login, not followed")
+            assert "tok-secret-123" not in str(caught.value)
+        result = scan.scan_target(client, scan.Matcher("spark.log.level", "DEBUG"))
+        assert result.status == scan.TARGET_FAILED and result.error.startswith("HTTP 308: redirected to ")
+        assert seen == []
+    finally:
+        for server in (elsewhere, proxy):
+            server.shutdown()
+            server.server_close()
 
 
 def test_a_paged_list_is_read_to_its_end_with_or_without_a_total():

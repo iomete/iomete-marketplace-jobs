@@ -1,4 +1,4 @@
-docker_image := iomete.azurecr.io/iomete/compute-config-scan
+docker_image := iometerelease.azurecr.io/iomete/compute-config-scan
 # Released by CI when VERSION changes on main, see the repo README.
 docker_tag := $(shell cut -d: -f2 VERSION)
 

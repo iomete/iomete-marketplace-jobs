@@ -336,10 +336,21 @@ def tls_context(insecure: bool = False, ca_bundle: str | None = None) -> ssl.SSL
     return context
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Follows no redirect, so that the server's 3xx comes back as the error it is here.
+
+    urllib would follow it and send the headers of the request along, the token among them, to whatever
+    address the answer names: the login host of a proxy in front of the API, or the same host on plain http."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ARG002 - urllib's signature
+        return None
+
+
 class ApiClient:
     """Minimal IOMETE REST client on urllib (no third-party packages inside the Spark image).
 
-    Retries network errors and gateway errors (502/503/504) only.
+    Retries network errors and gateway errors (502/503/504) only. A redirect is an error (NoRedirect): the
+    token goes to the address of the target and nowhere else.
     """
 
     def __init__(self, target: Target, timeout: float = DEFAULT_TIMEOUT, retries: int = 2, retry_delay: float = 3,
@@ -349,7 +360,7 @@ class ApiClient:
         self.retries = retries
         self.retry_delay = retry_delay
         self.opener = urllib.request.build_opener(
-            urllib.request.HTTPSHandler(context=tls_context(insecure, ca_bundle)))
+            urllib.request.HTTPSHandler(context=tls_context(insecure, ca_bundle)), NoRedirect())
 
     def url(self, path: str) -> str:
         return self.target.uri + path
@@ -370,6 +381,8 @@ class ApiClient:
                 return self.parsed(method, url, status, raw)
             except urllib.error.HTTPError as exc:
                 answer = exc.read()[:MAX_ERROR_BODY].decode("utf-8", errors="replace")
+                if 300 <= exc.code < 400:
+                    answer = redirect_text(exc.headers.get("Location"))
                 if self.target.token:   # a server that echoes the request must not put the token into an error
                     answer = answer.replace(self.target.token, MASKED)
                 last_error = ApiError(method, url, exc.code, answer)
@@ -409,6 +422,13 @@ class ApiClient:
 
     def put(self, path: str, body: Any) -> Any:
         return self.request("PUT", path, body)
+
+
+def redirect_text(location: str | None) -> str:
+    """The error text of a redirect: where it points, without the query, which may carry anything."""
+    where = (location or "").split("?")[0].split("#")[0][:200] or "an address it does not name"
+    return (f"redirected to {where}, not followed: the token is sent to the address of the target only. "
+            f"If the API has moved, give the target its new address")
 
 
 def items_of(payload: Any) -> list[dict[str, Any]]:
@@ -1095,6 +1115,11 @@ def target_settings(env: Mapping[str, str], args: argparse.Namespace) -> list[Ta
     else:
         raise ValueError("set SCAN_TARGETS (+ SCAN_TOKEN_<NAME>), SCAN_TARGETS_FILE or --targets-file")
     if args.only:
+        if not args.print_only:
+            # A run that writes the tables is what the next run compares with, and a cluster such a run
+            # does not hold counts as taken off the list: its computes would come back as new, their
+            # open_since lost.
+            raise ValueError("--only needs --print: a run that writes the tables scans every target")
         wanted = {n.strip().lower() for n in args.only.split(",") if n.strip()}
         unknown = wanted - {t.name for t in targets}
         if unknown:
@@ -1157,7 +1182,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--print", dest="print_only", action="store_true",
                    help="scan and print the findings; do not start Spark or write the tables")
     p.add_argument("--targets-file", help="CSV with name,uri,token rows (overrides SCAN_TARGETS*)")
-    p.add_argument("--only", help="comma-separated target names to scan (default: all)")
+    p.add_argument("--only", help="with --print: comma-separated target names to scan (default: all)")
     p.add_argument("--key", help="config key glob, e.g. spark.log.level (default: SCAN_KEY)")
     p.add_argument("--value", help="value glob, e.g. DEBUG; '' for any (default: SCAN_VALUE, else any)")
     p.add_argument("--database", help=f"database for the tables (default: SCAN_DATABASE or {DEFAULT_DATABASE})")

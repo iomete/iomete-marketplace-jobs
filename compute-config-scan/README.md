@@ -54,6 +54,8 @@ every other character replaced by `_` (`dev_east-1` becomes `SCAN_TOKEN_DEV_EAST
 into the job as a plain value. Create a secret of that name in the job's domain (domain → Settings →
 Secrets) and add it to the job under **Environment variables → from secret**. With a token that is not an
 admin's, the domains it may not read are skipped and the cluster is reported as not scanned completely.
+The token goes to the address in `SCAN_TARGETS` and nowhere else: the job follows no redirect and reports
+one as that cluster's error, so give each cluster the address that answers itself.
 
 **Its own cluster.** Name the cluster the job runs in with `SCAN_SOURCE_CLUSTER`, and list it in
 `SCAN_TARGETS`. From inside the cluster the console's public address is often not reachable; use the
