@@ -32,6 +32,6 @@ Pipeline data from your tables to IOMETE Lakehouse using Spark Streaming Job.
 **Spark Streaming Job Image**
 
 ```shell
-docker buildx build --platform linux/amd64,linux/arm64 --push -f table_sync/infra/Dockerfile -t iomete/iomete-kafka-sync:1.0.1 .
+docker build -f table_sync/infra/Dockerfile -t iomete-kafka-sync:dev .
 ```
 

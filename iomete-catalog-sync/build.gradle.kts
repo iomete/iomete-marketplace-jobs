@@ -79,6 +79,13 @@ allOpen {
     annotation("io.quarkus.test.junit.QuarkusTest")
 }
 
+// Keep Jackson in step with the version the Spark base image ships.
+configurations.all {
+    resolutionStrategy.eachDependency {
+        if (requested.group.startsWith("com.fasterxml.jackson")) useVersion("2.18.12")
+    }
+}
+
 configurations.compileClasspath {
     resolutionStrategy {
         force("org.scala-lang:scala-library:2.12.21")

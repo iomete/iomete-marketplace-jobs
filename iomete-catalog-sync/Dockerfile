@@ -4,5 +4,5 @@ WORKDIR /build
 COPY . .
 RUN ./gradlew --no-daemon clean quarkusBuild
 
-FROM iomete.azurecr.io/iomete/spark:3.5.7-v6
+FROM iometerelease.azurecr.io/iomete/spark:3.5.9-v2
 COPY --from=build /build/build/*-runner.jar /opt/spark/jars/

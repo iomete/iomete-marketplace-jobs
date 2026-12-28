@@ -1,4 +1,4 @@
-image := iomete.azurecr.io/iomete/iom-catalog-sync
+image := iometerelease.azurecr.io/iomete/iom-catalog-sync
 # Released by CI when VERSION changes on main, see the repo README.
 tag   := $(shell cut -d: -f2 VERSION)
 
