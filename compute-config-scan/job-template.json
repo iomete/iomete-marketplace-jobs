@@ -1,0 +1,13 @@
+{
+  "image": "iomete/compute-config-scan:2.0.0",
+  "mainApplicationFile": "local:///app/spark_config_scan.py",
+  "applicationType": "python",
+  "envVars": {
+    "SCAN_TARGETS": "my_cluster=https://console.my-cluster.example.com",
+    "SCAN_SOURCE_CLUSTER": "my_cluster",
+    "SCAN_KEY": "spark.log.level",
+    "SCAN_VALUE": "DEBUG",
+    "SCAN_TITLE": "Compute config scan"
+  },
+  "envSecrets": []
+}

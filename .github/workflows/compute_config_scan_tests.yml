@@ -1,0 +1,54 @@
+name: Compute Config Scan Tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'compute-config-scan/**'
+      - '.github/workflows/compute_config_scan_tests.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'compute-config-scan/**'
+      - '.github/workflows/compute_config_scan_tests.yml'
+  workflow_call:
+
+concurrency:
+  group: compute-config-scan-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      checks: write
+    defaults:
+      run:
+        working-directory: compute-config-scan
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: compute-config-scan/requirements-dev.txt
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      # The tests use an in-memory IOMETE API and a fake Spark session: no network, no PySpark.
+      - name: Run unit tests
+        run: python -m pytest tests/ --junitxml=test-results/junit.xml
+
+      - name: Publish test report
+        if: always()
+        uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce # v6.7.1
+        with:
+          report_paths: 'compute-config-scan/test-results/*.xml'
+          detailed_summary: true

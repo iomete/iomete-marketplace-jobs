@@ -1,0 +1,2 @@
+# For the tests only. The job needs the Python standard library and the PySpark of the Spark image.
+pytest==9.2.0

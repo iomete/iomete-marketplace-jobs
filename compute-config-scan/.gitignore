@@ -1,0 +1,7 @@
+# The envs file of deploy_dashboards.py holds an access token. Only the example is tracked.
+envs.csv
+*.csv
+!envs.example.csv
+# written by deploy_dashboards.py --out
+dashboards/
+test-results/
