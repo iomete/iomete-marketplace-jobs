@@ -11,7 +11,7 @@ case-insensitive patterns (`*`, `?`). Some examples:
 | Looking for | `SCAN_KEY` | `SCAN_VALUE` |
 | --- | --- | --- |
 | computes that log at DEBUG level | `spark.log.level` | `DEBUG` |
-| computes with dynamic allocation switched off | `spark.dynamicAllocation.enabled` | `false` |
+| computes with speculative execution switched on | `spark.speculation` | `true` |
 | computes that set any shuffle option at all | `spark.shuffle.*` | *(empty: any value)* |
 
 The first one is what the job was written for: a compute left at DEBUG level writes far more to its
@@ -52,8 +52,11 @@ since Spark only writes the tables.
 variable `SCAN_TOKEN_<NAME>`, where `<NAME>` is the cluster's name from `SCAN_TARGETS` in upper case with
 every other character replaced by `_` (`dev_east-1` becomes `SCAN_TOKEN_DEV_EAST_1`). Do not type a token
 into the job as a plain value. Create a secret of that name in the job's domain (domain → Settings →
-Secrets) and add it to the job under **Environment variables → from secret**. With a token that is not an
-admin's, the domains it may not read are skipped and the cluster is reported as not scanned completely.
+Secrets) and add it to the job under **Environment variables → from secret**. On IOMETE 3.19.x that needs
+Secrets V2, which is off by default there (Helm value `features.secretsV2.enabled`): without it the secret
+resolves to nothing and the job stops because the token is not set. With a token that is not an admin's,
+the scan can miss computes without any error, because the job sees only the computes the token's user may
+view; the domains it may not read are skipped and their cluster is reported as not scanned completely.
 The token goes to the address in `SCAN_TARGETS` and nowhere else: the job follows no redirect and reports
 one as that cluster's error, so give each cluster the address that answers itself.
 
@@ -87,7 +90,8 @@ in `SCAN_CONSOLE_URIS`, so that the links people click still open.
 **More than one setting.** One deployment looks for one setting. To look for another, deploy the job a
 second time with its own `SCAN_KEY`, its own `SCAN_TITLE` and **its own tables** (`SCAN_RUNS_TABLE`,
 `SCAN_FINDINGS_TABLE`, `SCAN_CHANGES_TABLE`, or another `SCAN_DATABASE`). Two deployments that share tables
-would each take the other's last run for its own and report its computes as fixed.
+would each take the other's last run for its own and report its computes as fixed. The same happens when
+`SCAN_KEY` or `SCAN_VALUE` of an existing deployment is changed, so give it new tables too.
 
 ## Tables
 
@@ -98,7 +102,7 @@ Created on the first run in `SCAN_DATABASE` (Iceberg, partitioned by day). Every
 | --- | --- |
 | `spark_config_scan_runs` | run: when, what was looked for, status, and per cluster how much was scanned and why it is incomplete, if it is |
 | `spark_config_scan_findings` | place a compute gets the setting from (and one per domain whose Global Spark Settings carry it): who owns it, where the key sits, its value |
-| `spark_config_scan_changes` | compute that is open and per cluster, each run against the last one: `WORSE`, `BETTER`, `SAME` or `NEW`, open since when |
+| `spark_config_scan_changes` | compute and per cluster, each run against the last one. `is_open` says whether it still needs attention and `open_since` since when; `change` is `WORSE` (for example a compute that has the setting now), `BETTER` (for example fixed), `SAME`, or `NEW` (no earlier scan to compare with) |
 | `spark_config_scan_dashboards` | installed dashboard, so that the job knows which link lists to rewrite |
 
 A run is `SUCCEEDED`, `PARTIAL` (a cluster was not scanned completely; what was read is recorded) or
@@ -119,7 +123,8 @@ python deploy_dashboards.py --envs envs.csv --host my_cluster --domain <domain> 
 The installer registers the dashboard in `spark_config_scan_dashboards`, and from then on the job rewrites
 its link list after every run, so the links always match the numbers. `--check` also runs each panel's
 query once; `--out <folder>` only writes the file; `--database`, `--runs-table` and `--findings-table` match
-a job that does not use the default tables. Change the dashboard in `deploy_dashboards.py`, not in the
+a job that does not use the default tables, and a second dashboard in the same domain needs `--folder` with
+a new name, or it replaces the first one. Change the dashboard in `deploy_dashboards.py`, not in the
 editor: a file in the Shared workspace is replaced on every install.
 
 ## Reports
@@ -136,8 +141,9 @@ and its owner, and a box per cluster that is not covered, with the cluster's own
 - **Teams** takes the report through a Workflows webhook of the channel ("When a Teams webhook request is
   received").
 
-A report never holds a config value, a secret or a token. A report that is due and cannot be sent makes
-the run fail, since silence means that nothing is open.
+A report shows the `SCAN_KEY` and `SCAN_VALUE` it searched for, so never put a credential into
+`SCAN_VALUE`. It holds no other config value, no secret and no token. A report that is due and cannot be
+sent makes the run fail, since silence means that nothing is open.
 
 ## On a laptop
 
