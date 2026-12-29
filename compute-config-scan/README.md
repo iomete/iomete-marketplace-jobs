@@ -91,7 +91,8 @@ in `SCAN_CONSOLE_URIS`, so that the links people click still open.
 second time with its own `SCAN_KEY`, its own `SCAN_TITLE` and **its own tables** (`SCAN_RUNS_TABLE`,
 `SCAN_FINDINGS_TABLE`, `SCAN_CHANGES_TABLE`, or another `SCAN_DATABASE`). Two deployments that share tables
 would each take the other's last run for its own and report its computes as fixed. The same happens when
-`SCAN_KEY` or `SCAN_VALUE` of an existing deployment is changed, so give it new tables too.
+`SCAN_KEY` or `SCAN_VALUE` of an existing deployment is changed, so give it new tables too, and install its
+dashboard again with the new table names (see Dashboard): the installed one keeps reading the old tables.
 
 ## Tables
 
