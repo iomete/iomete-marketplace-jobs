@@ -1,7 +1,7 @@
 # PySpark requirements
 pyspark==3.5.9
 pandas==2.3.3
-pyarrow==23.0.1
+pyarrow==26.0.1
 
 # Spark Connect requirements
 grpcio==1.86.1
